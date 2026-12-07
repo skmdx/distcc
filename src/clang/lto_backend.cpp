@@ -18,6 +18,7 @@
 #include "clang_compiler.h"
 #include "clang_inputs.h"
 #include <dlfcn.h>
+#include <unistd.h>
 
 using namespace llvm;
 namespace {
@@ -207,8 +208,9 @@ int dcc_lto_compile(const LtoInputs &inputs, ArrayRef<const char *> args, int ou
         }
         // Clang's index/profile readers require a pathname. The client child
         // lives in its private output directory; never expose the host cache.
-        auto data = MemoryBuffer::getOpenFile(*source, name, -1, false);
         name = "aux-" + std::to_string(*source);
+        if (!access(name.c_str(), R_OK)) return;
+        auto data = MemoryBuffer::getOpenFile(*source, name, -1, false);
         std::error_code error;
         raw_fd_ostream aux(name, error);
         if (!data || error) { resolved = false; return; }

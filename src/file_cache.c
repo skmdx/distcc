@@ -13,6 +13,7 @@
 #include <time.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #include <sys/uio.h>
@@ -26,7 +27,27 @@
 /* Shards serialize preparation, but share the former 64 * 4 MiB budget.
  * Capacity counts allocated bytes, including filesystem block rounding. */
 #define CACHE_SHARDS DCC_FILE_CACHE_SHARDS
-#define CACHE_BYTES DCC_FILE_CACHE_MAX
+static off_t cache_budget(int root)
+{
+    off_t budget = DCC_FILE_CACHE_MAX;
+    const char *env = getenv("DISTCCD_CACHE_MB");
+    if (env && *env) {
+        char *end = NULL;
+        errno = 0;
+        unsigned long long mb = strtoull(env, &end, 10);
+        if (!errno && end != env && !*end && mb >= 1 &&
+            mb <= (unsigned long long)(INT64_MAX >> 20))
+            budget = (off_t)(mb << 20);
+    }
+    struct statvfs vfs;
+    if (!fstatvfs(root, &vfs) && vfs.f_blocks > 0 && vfs.f_frsize > 0) {
+        unsigned __int128 total = (unsigned __int128)vfs.f_blocks * vfs.f_frsize;
+        unsigned __int128 cap = (total * 3) / 4;
+        if (cap >= (1U << 20) && (unsigned __int128)budget > cap)
+            budget = cap > (unsigned __int128)INT64_MAX ? (off_t)INT64_MAX : (off_t)cap;
+    }
+    return budget;
+}
 
 static void accessed(int fd, const char *key, const struct stat *st)
 {
@@ -88,7 +109,7 @@ static int write_all(int fd, const void *data, size_t size)
     return 0;
 }
 
-struct dcc_record_cache { int root, shards[2 * CACHE_SHARDS]; };
+struct dcc_record_cache { int root; off_t max_bytes; int shards[2 * CACHE_SHARDS]; };
 
 struct dcc_record_cache *dcc_file_cache_open(const char *tmp)
 {
@@ -97,6 +118,7 @@ struct dcc_record_cache *dcc_file_cache_open(const char *tmp)
     struct dcc_record_cache *cache = malloc(sizeof(*cache));
     if (!cache) { close(root); return NULL; }
     cache->root = root;
+    cache->max_bytes = cache_budget(root);
     for (unsigned i = 0; i < 2 * CACHE_SHARDS; ++i) cache->shards[i] = -1;
     return cache;
 }
@@ -239,7 +261,7 @@ static int oldest_first(const void *left, const void *right)
 
 /* Called only with the root quota locked, on first use or capacity pressure.
  * Publication is atomic; readers need neither the shard nor the quota lock. */
-static off_t make_room(int root, off_t size)
+static off_t make_room(int root, off_t size, off_t limit)
 {
     struct entry *entries = NULL;
     struct dirent *de;
@@ -290,10 +312,10 @@ static off_t make_room(int root, off_t size)
         closedir(dir);
         dir = NULL;
     }
-    if (count && bytes + size > CACHE_BYTES) {
+    if (count && bytes + size > limit) {
         /* Reclaim at least one former shard's allowance to amortize scans. */
-        off_t reserve = !size ? 0 : size > CACHE_BYTES / CACHE_SHARDS ? size : CACHE_BYTES / CACHE_SHARDS;
-        off_t target = reserve < CACHE_BYTES ? CACHE_BYTES - reserve : 0;
+        off_t reserve = !size ? 0 : size > limit / CACHE_SHARDS ? size : limit / CACHE_SHARDS;
+        off_t target = reserve < limit ? limit - reserve : 0;
         qsort(entries, count, sizeof(*entries), oldest_first);
         for (size_t i = 0; i < count && bytes > target; ++i) {
             if (fstatat(root, entries[i].path, &st, AT_SYMLINK_NOFOLLOW)) goto done;
@@ -349,7 +371,7 @@ static int quota_lock(int root, off_t *bytes)
     return fd;
 }
 
-static void publish_snapshot(int root, int shard, const char *key, int from)
+static void publish_snapshot(int root, int shard, const char *key, int from, off_t limit)
 {
     struct stat st;
     off_t bytes;
@@ -357,8 +379,8 @@ static void publish_snapshot(int root, int shard, const char *key, int from)
     off_t size = st.st_blocks * 512;
     int quota = quota_lock(root, &bytes);
     if (quota < 0) return;
-    if (bytes < 0 || bytes + size > CACHE_BYTES) bytes = make_room(root, size);
-    if (bytes < 0 || (bytes + size > CACHE_BYTES && !st.st_nlink) ||
+    if (bytes < 0 || bytes + size > limit) bytes = make_room(root, size, limit);
+    if (bytes < 0 || (bytes + size > limit && !st.st_nlink) ||
         quota_write(root, bytes + size)) goto done;
     (void)publish_file(shard, key, from);
 done:
@@ -371,7 +393,7 @@ void dcc_file_cache_put(struct dcc_record_cache *cache, const unsigned char *has
     struct stat st, directory;
     int shard = -1, lock = -1, from = -1, to = -1;
     from = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    if (from < 0 || fstat(from, &st) || !S_ISREG(st.st_mode) || (!shared && st.st_size > CACHE_BYTES))
+    if (from < 0 || fstat(from, &st) || !S_ISREG(st.st_mode) || (!shared && cache && st.st_size > cache->max_bytes))
         goto done;
     shard = cache_shard(cache, hash, key, 1);
     if (shard < 0) goto done;
@@ -390,14 +412,14 @@ void dcc_file_cache_put(struct dcc_record_cache *cache, const unsigned char *has
     }
     if (fstat(shard, &directory)) goto done;
     if (shared && st.st_dev == directory.st_dev) {
-        if (!fchmod(from, 0400)) publish_snapshot(cache->root, shard, key, from);
+        if (!fchmod(from, 0400)) publish_snapshot(cache->root, shard, key, from, cache->max_bytes);
         goto done;
     }
-    if (st.st_size > CACHE_BYTES) goto done;
+    if (st.st_size > cache->max_bytes) goto done;
     to = openat(shard, ".", O_RDWR | O_TMPFILE | O_CLOEXEC, 0600);
     if (to < 0) goto done;
     if (!dcc_copy_snapshot(from, to, st.st_size) && !fchmod(to, 0400))
-        publish_snapshot(cache->root, shard, key, to);
+        publish_snapshot(cache->root, shard, key, to, cache->max_bytes);
 done:
     if (to >= 0) close(to);
     if (from >= 0) close(from);
@@ -413,8 +435,8 @@ void dcc_file_cache_prune(struct dcc_record_cache *cache)
     /* RETRY cleanup shares the input-I/O workers. Never make retransmission
      * depend on another cache publisher releasing its maintenance lock. The
      * next successful publisher/pruner enforces the idle-cache bound. */
-    if (quota >= 0 && (bytes < 0 || bytes > CACHE_BYTES)) {
-        bytes = make_room(root, 0);
+    if (quota >= 0 && (bytes < 0 || bytes > cache->max_bytes)) {
+        bytes = make_room(root, 0, cache->max_bytes);
         if (bytes >= 0) (void)quota_write(root, bytes);
     }
     if (quota >= 0) close(quota);
@@ -443,7 +465,7 @@ static int record_lookup(struct dcc_record_cache *cache, const void *key, size_t
     if (shard < 0) return -1;
     int fd = openat(shard, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode) ||
-        st.st_size < (off_t)sizeof(struct record_header) || st.st_size > CACHE_BYTES) {
+        st.st_size < (off_t)sizeof(struct record_header) || st.st_size > cache->max_bytes) {
         if (fd >= 0) close(fd);
         return -1;
     }
@@ -458,9 +480,8 @@ static int record_contents(const void *record, size_t record_size, const void *k
     struct record_header header;
     if (record_size < sizeof(header)) return 0;
     memcpy(&header, storage, sizeof(header));
-    if (header.key_size != key_size || header.size > CACHE_BYTES || key_size > CACHE_BYTES - sizeof(header) ||
-        header.size > CACHE_BYTES - sizeof(header) - key_size ||
-        record_size != sizeof(header) + key_size + header.size) return 0;
+    if (header.key_size != key_size || key_size > record_size - sizeof(header) ||
+        header.size != record_size - sizeof(header) - key_size) return 0;
     if (memcmp(storage + sizeof(header), key, key_size) ||
         XXH3_64bits(storage + sizeof(header) + key_size, header.size) != header.digest) return 0;
     *data = storage + sizeof(header) + key_size;
@@ -493,7 +514,9 @@ static void record_write(struct dcc_record_cache *cache, const void *key, size_t
 {
     if (!cache) return;
     struct record_header header = {key_size, size, 0};
-    if (key_size > CACHE_BYTES - sizeof(header) || size > CACHE_BYTES - sizeof(header) - key_size) return;
+    if ((off_t)sizeof(header) > cache->max_bytes ||
+        key_size > (size_t)cache->max_bytes - sizeof(header) ||
+        size > (size_t)cache->max_bytes - sizeof(header) - key_size) return;
     header.digest = XXH3_64bits(data, size);
     char name[17];
     int shard = record_shard(cache, key, key_size, name), lock = -1, fd = -1;
@@ -503,7 +526,7 @@ static void record_write(struct dcc_record_cache *cache, const void *key, size_t
     fd = openat(shard, ".", O_WRONLY | O_TMPFILE | O_CLOEXEC, 0600);
     if (fd < 0) goto done;
     if (!write_record(fd, &header, key, data) && !fchmod(fd, 0400))
-        publish_snapshot(cache->root, shard, name, fd);
+        publish_snapshot(cache->root, shard, name, fd, cache->max_bytes);
 done:
     if (fd >= 0) close(fd);
     if (lock >= 0) close(lock);

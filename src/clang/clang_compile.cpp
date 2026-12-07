@@ -17,6 +17,7 @@
 #include "clang_codegen.h"
 #include "lto_backend.h"
 #include "clang_result.h"
+#include "clang_pch.h"
 
 namespace {
 // The driver sees the existing worker paths. Only the frontend uses the
@@ -163,10 +164,29 @@ static int remote(llvm::ArrayRef<const char *> argv, int fd) {
         auto finish = llvm::scope_exit([&] { files->finish(); });
         compiler->setFileManager(new clang::FileManager(invocation->getFileSystemOpts(), files));
         compiler->createSourceManager();
+        struct RemotePchBridge final : dcc_pch::RemoteBridge {
+            RemoteFiles &rf;
+            explicit RemotePchBridge(RemoteFiles &rf) : rf(rf) {}
+            void allow_local_file(const std::string &path) override { rf.allowLocalFile(path); }
+            bool prefetch_status(const std::vector<std::string> &paths) override {
+                std::vector<RemoteFiles::Query> q;
+                q.reserve(paths.size());
+                for (const auto &p : paths) q.push_back({DCC_FS_STATUS, p});
+                return !rf.prefetch(q);
+            }
+            bool stat_cached(llvm::StringRef path, dcc_pch::FileId &id,
+                             uint64_t &size, int64_t &mtime_ns) override {
+                return rf.statCached(path, id.fs, id.file, size, mtime_ns);
+            }
+        } pch_bridge(*files);
+        dcc_pch::Session pch(*compiler, args, cwd, llvm::sys::path::parent_path(root),
+                             client_identity, &pch_bridge, files);
+        pch.prepare();
         dcc_result::Result result(*files, *compiler, cwd);
         auto generated = dcc_clang_codegen(*compiler, [&](unsigned count) { return files->codegen_cpus(count); },
                                            &result);
         ok = generated ? *generated : clang::ExecuteCompilerInvocation(compiler.get());
+        pch.finish(ok);
     }
     return ok ? 0 : 1;
 }

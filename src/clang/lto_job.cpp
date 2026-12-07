@@ -200,12 +200,20 @@ int dcc_lto_local(const char *description, unsigned operation) {
     inputs.cwd = cwd->str(); inputs.partitions = *count; inputs.manifest = "partitions.json";
     inputs.localIndex = index->str();
     if (!reserve_descriptors(files->size() + 64)) return fail(strerror(errno));
+    int out_dir = open(dir.str().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    auto close_dir = scope_exit([&] { if (out_dir >= 0) close(out_dir); });
     for (auto &item : *files) {
         auto path = item.second.getAsString();
         if (!path) return fail("invalid snapshot");
         int fd = open(path->str().c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
         if (fd < 0) return fail(strerror(errno));
         inputs.files[item.first] = fd;
+        struct stat st;
+        if (out_dir >= 0 && !fstat(fd, &st) && (st.st_mode & 07777) == 0400 &&
+            st.st_size >= (1 << 20)) {
+            std::string alias = "aux-" + std::to_string(fd);
+            if (linkat(AT_FDCWD, path->str().c_str(), out_dir, alias.c_str(), 0) < 0) {}
+        }
     }
     std::vector<std::string> words;
     SmallVector<const char *> command;
@@ -215,6 +223,7 @@ int dcc_lto_local(const char *description, unsigned operation) {
         words.push_back(word->str());
     }
     for (auto &word : words) command.push_back(word.c_str());
+    if (out_dir >= 0) { close(out_dir); out_dir = -1; }
     int sink = open("/dev/null", O_WRONLY | O_CLOEXEC);
     if (sink < 0 || !enter_output(dir)) return fail(strerror(errno));
     return dcc_lto_compile(inputs, command, sink);

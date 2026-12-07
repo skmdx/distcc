@@ -13,7 +13,13 @@
 int dcc_copy_snapshot(int from, int to, uint64_t size);
 /* Hash the known extent [0, size) without changing the descriptor offset.
  * The caller owns a stable input; read errors and premature EOF return -1. */
+struct stat;
 int dcc_file_digest(int fd, off_t size, unsigned char hash[DCC_FILE_HASH_SIZE]);
+/* Lock-free broker-shared XXH3 digest cache keyed on stat identity; falls back
+ * to dcc_file_digest when no broker is reachable. When verify_fd is nonzero,
+ * publication requires fstat(fd) to still match *st. */
+int dcc_broker_file_digest(int fd, const struct stat *st, int verify_fd,
+                           unsigned char hash[DCC_FILE_HASH_SIZE]);
 /* One owner uses a cache handle at a time. Destination ancestors exist.
  * Shared inputs are immutable. Only verified content is published. */
 struct dcc_record_cache;

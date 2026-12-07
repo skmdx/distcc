@@ -1122,6 +1122,80 @@ int main() {
                     reused = self.command(args)
                     self.assertEqual((native.returncode,native.stdout),(reused.returncode,reused.stdout))
 
+    def test_auto_pch_soundness_and_visibility(self):
+        capacity = self.peer(stats_response(cpus=4, jobs=4, cores=4))
+        host = self.host(0, f',tcp,stats={capacity.port}')
+        self.start_local(host)
+        self.env['DISTCC_HOSTS'] = host
+        clangxx = shutil.which('clang++')
+        if not clangxx:
+            self.skipTest('clang++ unavailable')
+        self.compiler = clangxx
+        pch_dir = self.work / 'pch'
+        pch_dir.mkdir(mode=0o700)
+        hidden = self.work / 'hidden.h'
+        hidden.write_text('/* forced hidden */\n#pragma GCC visibility push(hidden)\n')
+        hdr = self.work / 'shared.h'
+        hdr.write_text('#ifndef SHARED_H\n#define SHARED_H\n'
+                       '#ifdef ALT_VAL\nstatic inline int shared_val() { return 99; }\n'
+                       '#else\nstatic inline int shared_val() { return 7; }\n#endif\n'
+                       '#endif\n')
+        self.env.update(DISTCC_PCH_DIR=str(pch_dir), DISTCC_PCH_VERBOSE='1', DISTCC_PCH_MIN_MS='0')
+        for i in range(4):
+            src = self.work / f'tu{i}.cpp'
+            src.write_text(f'#include "shared.h"\nint fn{i}() {{ return shared_val() + {i}; }}\n')
+            res = self.command(['-O2', '-include', str(hidden), '-MD', '-MF', str(self.work / f'tu{i}.d'),
+                                '-c', str(src), '-o', str(self.work / f'tu{i}.o')])
+            self.assertEqual(res.returncode, 0, res.stderr)
+            if i == 2:
+                self.assertIn(b'distcc pch: built', res.stderr)
+                self.assertIn(b'distcc pch: hit dir=', res.stderr)
+            elif i == 3:
+                self.assertIn(b'distcc pch: hit dir=', res.stderr)
+            dep = (self.work / f'tu{i}.d').read_text()
+            self.assertNotIn('.pch', dep)
+            self.assertIn('shared.h', dep)
+        # Visibility pragma must be preserved on PCH-compiled symbols.
+        readelf = shutil.which('llvm-readelf') or shutil.which('readelf')
+        if readelf:
+            syms = subprocess.check_output([readelf, '-Ws', str(self.work / 'tu3.o')], text=True)
+            fn3_line = next(l for l in syms.splitlines() if '_Z3fn3v' in l)
+            self.assertIn('HIDDEN', fn3_line)
+        # Macro conflict before #include must bypass PCH and preserve semantics.
+        conflict = self.work / 'conflict.cpp'
+        conflict.write_text('#define ALT_VAL 1\n#include "shared.h"\nint main() { return shared_val() == 99 ? 0 : 1; }\n')
+        res = self.command(['-O2', '-include', str(hidden), '-c', str(conflict),
+                            '-o', str(self.work / 'conflict.o')])
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertNotIn(b'distcc pch: hit', res.stderr)
+        subprocess.check_call([clangxx, str(self.work / 'conflict.o'), '-o', str(self.work / 'conflict')])
+        self.assertEqual(subprocess.run([str(self.work / 'conflict')]).returncode, 0)
+        # TU not including shared.h must bypass PCH and keep .d free of phantom headers.
+        plain = self.work / 'plain.cpp'
+        plain.write_text('int solo() { return 1; }\n')
+        res = self.command(['-O2', '-include', str(hidden), '-MD', '-MF', str(self.work / 'plain.d'),
+                            '-c', str(plain), '-o', str(self.work / 'plain.o')])
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertNotIn(b'distcc pch: hit', res.stderr)
+        self.assertNotIn('shared.h', (self.work / 'plain.d').read_text())
+        # Header modification invalidates cached PCH.
+        hdr.write_text('#ifndef SHARED_H\n#define SHARED_H\nstatic inline int shared_val() { return 42; }\n#endif\n')
+        st = hdr.stat()
+        os.utime(hdr, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+        edited = self.work / 'edited.cpp'
+        edited.write_text('#include "shared.h"\nint main() { return shared_val() == 42 ? 0 : 1; }\n')
+        res = self.command(['-O2', '-include', str(hidden), '-c', str(edited),
+                            '-o', str(self.work / 'edited.o')])
+        self.assertEqual(res.returncode, 0, res.stderr)
+        subprocess.check_call([clangxx, str(self.work / 'edited.o'), '-o', str(self.work / 'edited')])
+        self.assertEqual(subprocess.run([str(self.work / 'edited')]).returncode, 0)
+        # Opt-out via DISTCC_CLANG_PCH=0 produces zero PCH hits.
+        self.env['DISTCC_CLANG_PCH'] = '0'
+        res = self.command(['-O2', '-include', str(hidden), '-c', str(self.work / 'tu3.cpp'),
+                            '-o', str(self.work / 'tu3_off.o')])
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertNotIn(b'distcc pch:', res.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()

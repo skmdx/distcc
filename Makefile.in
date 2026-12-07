@@ -1350,4 +1350,4 @@ src/gcc_frontend.o src/plan_memo.o src/h_compile.o: src/plan_memo.h
 src/frontend_fs.o src/tcp_client.o src/local_clang.o: src/frontend_fs.h
 HEADERS += src/tcp_job.h src/tcp_async.h src/clang_worker.h
 HEADERS += src/job.h
-HEADERS += src/frontend_fs.h src/frontend_identity.h src/gcc_files.h src/remote_files.h src/clang/remote_files.h src/fd_io.h
+HEADERS += src/frontend_fs.h src/frontend_identity.h src/gcc_files.h src/remote_files.h src/clang/remote_files.h src/clang/clang_pch.h src/fd_io.h

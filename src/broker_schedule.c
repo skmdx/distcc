@@ -778,7 +778,7 @@ static enum decision place_job(struct broker_schedule *broker, struct client *cl
             lease_add(&schedule->leases, best.forecast.finish);
         }
         double delay = best.forecast.start - best.forecast.prepare - .02;
-        if (delay < .05) delay = .05;
+        if (delay < .25) delay = .25;
         if (delay > 1) delay = 1;
         client->deadline = now + delay;
     } else if (best.peer >= 0 && (!local_cpp || broker->cpp_busy < cpp_limit(broker))) {

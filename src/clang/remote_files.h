@@ -141,6 +141,17 @@ class RemoteFiles : public llvm::vfs::FileSystem {
     std::string system_key;
     bool recording = false, stable = true;
     std::vector<std::string> observations;
+    std::vector<std::string> local_files;
+    std::vector<std::string> local_dirs;
+    bool isLocalFile(llvm::StringRef name) const {
+        for (const auto &p : local_files) if (name == p) return true;
+        return false;
+    }
+    bool isLocalPath(llvm::StringRef name) const {
+        if (isLocalFile(name)) return true;
+        for (const auto &d : local_dirs) if (name == d) return true;
+        return false;
+    }
     void observe(llvm::StringRef name, unsigned operation, std::error_code error = {}) {
         if (!recording) return;
         if (!llvm::json::isUTF8(name) || observations.size() >= DCC_JOB_INPUT_MAX) {
@@ -243,6 +254,23 @@ public:
     RemoteFiles(int fd, std::string cwd, const dcc_file_cache_api &cache,
                 std::string identity, std::string cache_root)
         : connection(fd, cache, std::move(identity), cache_root), cwd(std::move(cwd)) { connection.async_writes(cache_root); }
+    void allowLocalFile(const std::string &path) {
+        if (!isLocalFile(path)) local_files.push_back(path);
+        std::string dir = llvm::sys::path::parent_path(path).str();
+        if (!dir.empty() && std::find(local_dirs.begin(), local_dirs.end(), dir) == local_dirs.end())
+            local_dirs.push_back(std::move(dir));
+    }
+    bool statCached(llvm::StringRef path, uint64_t &fs_id, uint64_t &file_id,
+                    uint64_t &size, int64_t &mtime_ns) const {
+        auto it = entries.find(path);
+        if (it == entries.end() || it->second.error || !S_ISREG(it->second.mode())) return false;
+        const char *p = it->second.version.data();
+        fs_id = number(p, 8);
+        file_id = number(p + 8, 8);
+        mtime_ns = (int64_t)number(p + 16, 8);
+        size = number(p + 24, 8);
+        return true;
+    }
     using Query = dccfs::Connection::Query;
     std::error_code prefetch(const std::vector<Query> &queries) {
         return connection.batch(DCC_FS_BATCH, queries, [this](const Query &query, std::error_code ec, const dccfs::Buffer &data) {
@@ -425,6 +453,7 @@ public:
     }
     llvm::ErrorOr<llvm::vfs::Status> status(const llvm::Twine &path) override {
         auto name = absolute(path);
+        if (isLocalPath(name)) return llvm::vfs::getRealFileSystem()->status(name);
         auto result = statusImpl(name);
         observe(name, 1, result ? std::error_code{} : result.getError());
         return result;
@@ -498,6 +527,7 @@ public:
     }
     llvm::ErrorOr<std::unique_ptr<llvm::vfs::File>> openFileForRead(const llvm::Twine &path) override {
         auto name = absolute(path);
+        if (isLocalFile(name)) return llvm::vfs::getRealFileSystem()->openFileForRead(name);
         auto result = openImpl(name);
         if (result) reads[llvm::sys::path::parent_path(name).str()].insert(llvm::sys::path::filename(name).str());
         // A failed file open does not invalidate path metadata: an include
@@ -544,6 +574,7 @@ public:
     llvm::ErrorOr<std::string> getCurrentWorkingDirectory() const override { return cwd; }
     std::error_code getRealPath(const llvm::Twine &path, llvm::SmallVectorImpl<char> &output) override {
         auto name = absolute(path);
+        if (isLocalPath(name)) return llvm::vfs::getRealFileSystem()->getRealPath(name, output);
         auto found = entries.find(name);
         if (found != entries.end() && found->second.have_real) {
             auto &resolved = found->second.resolved;

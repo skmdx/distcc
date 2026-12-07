@@ -90,12 +90,43 @@ static uint64_t number(json_object *obj, const char *key) {
     return json_object_get_uint64(v);
 }
 
+static void append_profile_inputs(const Words &args, Words &inputs) {
+    static constexpr const char *prefixes[] = {
+        "-fprofile-use=", "-fprofile-instr-use=", "-fprofile-instrument-use-path=",
+        "-fprofile-sample-use=", "-fprofile-remapping-file=", "-fmemory-profile-use=",
+    };
+    static constexpr const char *separate[] = {
+        "-fprofile-instrument-use-path", "-fprofile-remapping-file", "-fmemory-profile-use",
+    };
+    auto add = [&](const string &path) {
+        if (!path.empty() && std::find(inputs.begin(), inputs.end(), path) == inputs.end())
+            inputs.push_back(path);
+    };
+    for (size_t i = 0; i < args.size(); ++i) {
+        const string &a = args[i];
+        bool matched = false;
+        for (const char *p : prefixes) {
+            size_t len = strlen(p);
+            if (a.size() > len && a.compare(0, len, p) == 0) {
+                add(a.substr(len));
+                matched = true;
+                break;
+            }
+        }
+        if (!matched && i + 1 < args.size()) {
+            for (const char *p : separate)
+                if (a == p) { add(args[++i]); break; }
+        }
+    }
+}
+
 Request parse_request(const string &data) {
     auto doc = parse(data);
     Request request;
     auto common = field(doc.get(), "common");
     request.args = words(field(common, "args"));
     request.inputs = words(field(common, "inputs"));
+    append_profile_inputs(request.args, request.inputs);
     json_object *v;
     if (json_object_object_get_ex(common, "linker_output", &v)) request.linker_output = word(v);
     if (json_object_object_get_ex(common, "outputs", &v)) request.outputs = words(v);
@@ -103,6 +134,7 @@ Request parse_request(const string &data) {
     for (size_t i = 0, n = count(list); i < n; ++i) {
         auto obj = json_object_array_get_idx(list, i);
         Backend job{words(field(obj, "args")), words(field(obj, "inputs")), words(field(obj, "outputs")), {}};
+        append_profile_inputs(job.args, job.inputs);
         const auto &driver = request.args.empty() ? job.args : request.args;
         require(!driver.empty() && !driver.front().empty(), "missing compiler");
         require((!request.inputs.empty() || !job.inputs.empty()) && !job.outputs.empty(), "missing backend input or output");
@@ -127,10 +159,12 @@ static auto stamp(const struct stat &s) {
 struct Snapshot {
     string path;
     uint64_t size;
+    std::optional<struct stat> origin;
     std::once_flag ready;
     std::array<unsigned char, DCC_FILE_HASH_SIZE> hash;
     Snapshot(string p, uint64_t bytes) : path(std::move(p)), size(bytes) {}
-    Snapshot(string p, int input, const struct stat &before) : Snapshot(std::move(p), before.st_size) {
+    Snapshot(string p, int input, const struct stat &before)
+        : path(std::move(p)), size(before.st_size), origin(before) {
         Fd output(open(path.c_str(), O_WRONLY | O_EXCL | O_CREAT | O_CLOEXEC, 0400));
         check(!dcc_copy_snapshot(input, output.fd, size), "snapshot " + path);
         require(stamp(before) == stamp(state(input)), "input changed during snapshot");
@@ -138,7 +172,10 @@ struct Snapshot {
     const auto &digest() {
         std::call_once(ready, [&] {
             auto fd = regular(path);
-            check(!dcc_file_digest(fd.fd, size, hash.data()), "fingerprint " + path);
+            if (origin)
+                check(!dcc_broker_file_digest(fd.fd, &*origin, 0, hash.data()), "fingerprint " + path);
+            else
+                check(!dcc_file_digest(fd.fd, size, hash.data()), "fingerprint " + path);
         });
         return hash;
     }

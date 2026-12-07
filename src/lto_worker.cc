@@ -88,6 +88,31 @@ extern "C" int dcc_lto_helper(const dcc_job *job, char *path) {
 extern "C" int dcc_spawn_backend(pid_t *pid, int channel, const char *helper, const dcc_job *job) {
     try {
         Sandbox box(Root::ResidentLLVM);
+        if (env("SANDBOX_ON") != "1") {
+            if (const char *preload = getenv("LD_PRELOAD"); preload && *preload) {
+                std::string kept;
+                for (const auto &tok : split(preload, ':')) {
+                    for (const auto &entry : split(tok, ' ')) {
+                        if (entry.empty()) continue;
+                        bool mounted = false;
+                        for (const char *base : runtime) {
+                            size_t n = strlen(base);
+                            if (entry.size() > n && entry.compare(0, n, base) == 0 && entry[n] == '/') {
+                                mounted = true;
+                                break;
+                            }
+                        }
+                        if (mounted && access(entry.c_str(), R_OK) == 0)
+                            kept += (kept.empty() ? "" : ":") + entry;
+                    }
+                }
+                if (!kept.empty()) {
+                    box.args.insert(box.args.end(), {"--setenv", "LD_PRELOAD", kept});
+                    if (const char *mc = getenv("MALLOC_CONF"); mc && *mc)
+                        box.args.insert(box.args.end(), {"--setenv", "MALLOC_CONF", mc});
+                }
+            }
+        }
         if (job->kind == DCC_JOB_RUST_CGU) {
             box.mount(helper, "/backend");
             box.command({"/backend", "--worker", "3"});

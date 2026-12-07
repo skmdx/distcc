@@ -7,6 +7,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <pthread.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <sys/sendfile.h>
@@ -18,6 +20,7 @@
 #include "job.h"
 #include "tcp_job.h"
 #include "file_cache.h"
+#include "rust/api.h"
 #include "exitcode.h"
 #include "trace.h"
 #include "workload.h"
@@ -101,6 +104,126 @@ static int publish(int *source, struct dcc_job_result *result, unsigned index, c
     *source = -1;
     return failed || rename(result->temporary[index], path) ? EXIT_IO_ERROR : 0;
 }
+#ifdef __linux__
+struct dcc_digest_entry {
+    uint64_t sequence, key[7], digest;
+};
+#define DCC_DIGEST_SLOTS 16384U
+#define DCC_DIGEST_BYTES ((size_t)DCC_DIGEST_SLOTS * sizeof(struct dcc_digest_entry))
+
+static pthread_mutex_t digest_table_lock = PTHREAD_MUTEX_INITIALIZER;
+static int digest_table_fd = -1;
+static struct dcc_digest_entry *digest_table = NULL;
+static int digest_table_attempted = 0;
+
+static void digest_key_from_stat(const struct stat *st, uint64_t key[7])
+{
+    key[0] = (uint64_t)st->st_dev;
+    key[1] = (uint64_t)st->st_ino;
+    key[2] = (uint64_t)st->st_size;
+    key[3] = (uint64_t)st->st_mtim.tv_sec;
+    key[4] = (uint64_t)st->st_mtim.tv_nsec;
+    key[5] = (uint64_t)st->st_ctim.tv_sec;
+    key[6] = (uint64_t)st->st_ctim.tv_nsec;
+}
+
+static struct dcc_digest_entry *digest_table_get(int *backing_fd)
+{
+    struct dcc_digest_entry *t = __atomic_load_n(&digest_table, __ATOMIC_ACQUIRE);
+    if (t) { *backing_fd = digest_table_fd; return t; }
+    pthread_mutex_lock(&digest_table_lock);
+    if (!digest_table && !digest_table_attempted) {
+        digest_table_attempted = 1;
+        int fd = -1;
+        int owner = dcc_broker_worker_get(DCC_RUST_DIGEST_TABLE, &fd);
+        if (owner >= 0) {
+            int created = dcc_job_memfd("distcc-rust-input-digests");
+            if (created >= 0 && !ftruncate(created, (off_t)DCC_DIGEST_BYTES) &&
+                !fcntl(created, F_ADD_SEALS, F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL)) {
+                dcc_broker_worker_put(owner, created);
+                fd = created;
+            } else {
+                if (created >= 0) close(created);
+                dcc_broker_release(owner);
+            }
+        }
+        struct stat st;
+        if (fd >= 0 && !fstat(fd, &st) && (size_t)st.st_size == DCC_DIGEST_BYTES) {
+            void *mapped = mmap(NULL, DCC_DIGEST_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            if (mapped != MAP_FAILED) {
+                digest_table_fd = fd;
+                __atomic_store_n(&digest_table, (struct dcc_digest_entry *)mapped, __ATOMIC_RELEASE);
+                fd = -1;
+            }
+        }
+        if (fd >= 0) close(fd);
+    }
+    t = digest_table;
+    *backing_fd = digest_table_fd;
+    pthread_mutex_unlock(&digest_table_lock);
+    return t;
+}
+#endif
+
+int dcc_broker_file_digest(int fd, const struct stat *st, int verify_fd,
+                           unsigned char hash[DCC_FILE_HASH_SIZE])
+{
+#ifdef __linux__
+    int backing = -1;
+    struct dcc_digest_entry *table = digest_table_get(&backing);
+    uint64_t key[7];
+    size_t slot = 0;
+    if (table) {
+        digest_key_from_stat(st, key);
+        slot = XXH3_64bits(key, sizeof(key)) % DCC_DIGEST_SLOTS;
+        struct dcc_digest_entry *e = &table[slot];
+        uint64_t seq = __atomic_load_n(&e->sequence, __ATOMIC_SEQ_CST);
+        if (seq && !(seq & 1)) {
+            uint64_t observed[7];
+            for (size_t j = 0; j < 7; ++j)
+                observed[j] = __atomic_load_n(&e->key[j], __ATOMIC_SEQ_CST);
+            uint64_t value = __atomic_load_n(&e->digest, __ATOMIC_SEQ_CST);
+            if (!memcmp(observed, key, sizeof(key)) &&
+                seq == __atomic_load_n(&e->sequence, __ATOMIC_SEQ_CST)) {
+                memcpy(hash, &value, DCC_FILE_HASH_SIZE);
+                return 0;
+            }
+        }
+    }
+    if (dcc_file_digest(fd, st->st_size, hash)) return -1;
+    if (table) {
+        if (verify_fd) {
+            struct stat after;
+            uint64_t after_key[7];
+            if (fstat(fd, &after)) return 0;
+            digest_key_from_stat(&after, after_key);
+            if (memcmp(after_key, key, sizeof(key))) return 0;
+        }
+        struct flock lock = {
+            .l_type = F_WRLCK, .l_whence = SEEK_SET,
+            .l_start = (off_t)slot, .l_len = 1,
+        };
+        if (!fcntl(backing, F_SETLK, &lock)) {
+            struct dcc_digest_entry *e = &table[slot];
+            uint64_t seq = __atomic_load_n(&e->sequence, __ATOMIC_SEQ_CST) | 1;
+            __atomic_store_n(&e->sequence, seq, __ATOMIC_SEQ_CST);
+            for (size_t j = 0; j < 7; ++j)
+                __atomic_store_n(&e->key[j], key[j], __ATOMIC_SEQ_CST);
+            uint64_t value;
+            memcpy(&value, hash, DCC_FILE_HASH_SIZE);
+            __atomic_store_n(&e->digest, value, __ATOMIC_SEQ_CST);
+            __atomic_store_n(&e->sequence, seq + 1, __ATOMIC_SEQ_CST);
+            lock.l_type = F_UNLCK;
+            (void)fcntl(backing, F_SETLK, &lock);
+        }
+    }
+    return 0;
+#else
+    (void)verify_fd;
+    return dcc_file_digest(fd, st->st_size, hash);
+#endif
+}
+
 /* Auxiliary files are read by code generation after preprocessing. Hold the
  * opened generation through retries; the receiver verifies the content hash. */
 static int auxiliary_inputs(struct dcc_job *job, char **paths)
@@ -121,7 +244,7 @@ static int auxiliary_inputs(struct dcc_job *job, char **paths)
         in->fd = open(*p, O_RDONLY | O_CLOEXEC);
         if (!in->path || in->fd < 0 || fstat(in->fd, &st) || !S_ISREG(st.st_mode)) return -1;
         in->plain_size = st.st_size;
-        if (dcc_file_digest(in->fd, st.st_size, in->digest)) return -1;
+        if (dcc_broker_file_digest(in->fd, &st, 1, in->digest)) return -1;
         in->cached = 1;
     }
     return 0;

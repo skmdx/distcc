@@ -547,81 +547,6 @@ struct Invocation {
     }
 };
 
-// Warm hits read exactly one shared cache line group. Writers only lock a
-// colliding slot while publishing it. POSIX record locks die with the client,
-// so a later writer can repair an interrupted (odd-generation) publication.
-class Digests {
-    using Key = std::array<uint64_t, 7>;
-    struct Entry {
-        uint64_t sequence, key[7], digest;
-    };
-    static constexpr size_t slots = 16384, bytes = slots * sizeof(Entry);
-    Fd backing;
-    Entry *table;
-    static int acquire() {
-        int fd = -1;
-        Lease owner{dcc_broker_worker_get(DCC_RUST_DIGEST_TABLE, &fd)};
-        if (owner.id >= 0) {
-            Fd file(dcc_job_memfd("distcc-rust-input-digests"));
-            check(!ftruncate(file.fd, bytes) &&
-                      !fcntl(file.fd, F_ADD_SEALS, F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL),
-                  "bound digest table");
-            dcc_broker_worker_put(owner.id, file.fd);
-            owner.id = -1;
-            fd = file.fd;
-            file.fd = -1;
-        }
-        return fd;
-    }
-
-  public:
-    Digests() : backing(acquire()) {
-        check(descriptor_state(backing.fd).st_size == bytes, "digest table size");
-        table = static_cast<Entry *>(mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, backing.fd, 0));
-        check(table != MAP_FAILED, "map digest table");
-    }
-    ~Digests() { munmap(table, bytes); }
-    void get(const fs::path &path, int fd, const struct stat &st, unsigned char *out) {
-        Key key = {uint64_t(st.st_dev),         uint64_t(st.st_ino),          uint64_t(st.st_size),
-                   uint64_t(st.st_mtim.tv_sec), uint64_t(st.st_mtim.tv_nsec), uint64_t(st.st_ctim.tv_sec),
-                   uint64_t(st.st_ctim.tv_nsec)};
-        size_t i = XXH3_64bits(key.data(), sizeof(key)) % slots;
-        Entry &e = table[i];
-        auto seq = __atomic_load_n(&e.sequence, __ATOMIC_SEQ_CST);
-        if (seq && !(seq & 1)) {
-            Key observed;
-            for (size_t j = 0; j < key.size(); ++j)
-                observed[j] = __atomic_load_n(e.key + j, __ATOMIC_SEQ_CST);
-            uint64_t value = __atomic_load_n(&e.digest, __ATOMIC_SEQ_CST);
-            if (observed == key && seq == __atomic_load_n(&e.sequence, __ATOMIC_SEQ_CST)) {
-                memcpy(out, &value, sizeof(value));
-                return;
-            }
-        }
-        check(!dcc_file_digest(fd, st.st_size, out), "hash Rust input");
-        verify(path, st, fd);
-        struct flock lock{};
-        lock.l_type = F_WRLCK;
-        lock.l_whence = SEEK_SET;
-        lock.l_start = i;
-        lock.l_len = 1;
-        if (fcntl(backing.fd, F_SETLK, &lock)) {
-            if (errno == EACCES || errno == EAGAIN)
-                return;
-            check(false, "lock digest entry");
-        }
-        seq = __atomic_load_n(&e.sequence, __ATOMIC_SEQ_CST) | 1;
-        __atomic_store_n(&e.sequence, seq, __ATOMIC_SEQ_CST);
-        for (size_t j = 0; j < key.size(); ++j)
-            __atomic_store_n(e.key + j, key[j], __ATOMIC_SEQ_CST);
-        uint64_t digest;
-        memcpy(&digest, out, sizeof(digest));
-        __atomic_store_n(&e.digest, digest, __ATOMIC_SEQ_CST);
-        __atomic_store_n(&e.sequence, seq + 1, __ATOMIC_SEQ_CST);
-        lock.l_type = F_UNLCK;
-        check(!fcntl(backing.fd, F_SETLK, &lock), "unlock digest entry");
-    }
-};
 
 class Inputs {
     States states;
@@ -632,7 +557,6 @@ class Inputs {
     Inputs(const std::set<fs::path> &paths, const std::map<fs::path, fs::path> &observed, timespec start) {
         if (paths.size() > DCC_JOB_INPUT_MAX)
             throw Local("too many Rust inputs");
-        Digests digests;
         for (const auto &p : paths) {
             if (below(p, DCC_RUST_ROOT) || below(p, "/dev") || below(p, "/proc") || below(p, "/sys") ||
                 std::any_of(std::begin(runtime), std::end(runtime), [&](auto &r) { return below(p, r); }))
@@ -660,8 +584,9 @@ class Inputs {
             in.fd = fd;
             in.plain_size = st.st_size;
             verify(p, st, fd);
-            digests.get(p, fd, st, in.digest);
-            in.cached = st.st_size <= DCC_FILE_CACHE_MAX ? DCC_CACHE_LOOKUP : DCC_UNCACHED;
+            check(!dcc_broker_file_digest(fd, &st, 1, in.digest), "hash Rust input");
+            verify(p, st, fd);
+            in.cached = DCC_CACHE_LOOKUP;
             files.push_back(in);
         }
     }

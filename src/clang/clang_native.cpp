@@ -20,6 +20,7 @@
 #include <functional>
 #include "clang_codegen.h"
 #include "clang_compiler.h"
+#include "clang_pch.h"
 #include "compiler_command.h"
 #include "link_inputs.h"
 #include "lto_backend.h"
@@ -70,9 +71,20 @@ public:
 int compile_cc1(llvm::ArrayRef<const char *> command) {
     auto invocation = std::make_shared<clang::CompilerInvocation>();
     DccChildCompiler instance(new clang::CompilerInstance(invocation));
-    if (!dcc_parse_compiler_invocation(*instance, command.drop_front(2), command.front())) return 1;
-    if (auto result = dcc_clang_codegen(*instance)) return *result ? 0 : 1;
-    return clang::ExecuteCompilerInvocation(instance.get()) ? 0 : 1;
+    auto cc1 = command.drop_front(2);
+    if (!dcc_parse_compiler_invocation(*instance, cc1, command.front())) return 1;
+    llvm::SmallString<256> cwd;
+    bool have_cwd = !llvm::sys::fs::current_path(cwd);
+    std::optional<dcc_pch::Session> pch;
+    if (have_cwd) {
+        pch.emplace(*instance, cc1, cwd);
+        pch->prepare();
+    }
+    bool ok;
+    if (auto result = dcc_clang_codegen(*instance)) ok = *result;
+    else ok = clang::ExecuteCompilerInvocation(instance.get());
+    if (pch) pch->finish(ok);
+    return ok ? 0 : 1;
 }
 
 int run(llvm::ArrayRef<const char *> original) {

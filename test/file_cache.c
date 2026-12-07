@@ -13,6 +13,9 @@ static ssize_t test_pread(int, void *, size_t, off_t);
 #include <signal.h>
 
 const char *rs_program_name = "file_cache";
+int dcc_broker_worker_get(const char *key, int *worker) { (void)key; *worker = -1; return -1; }
+void dcc_broker_worker_put(int lease, int worker) { (void)lease; (void)worker; }
+void dcc_broker_release(int lease) { (void)lease; }
 
 static int partial_reads, interrupted, truncate_next;
 static ssize_t test_pread(int fd, void *buffer, size_t length, off_t offset)
@@ -166,6 +169,12 @@ int main(int argc, char **argv)
     int quota = quota_lock(root, &reserved);
     assert(quota >= 0 && reserved == DCC_FILE_CACHE_MAX);
     close(quota); dcc_file_cache_close(cache);
+    /* Verify DISTCCD_CACHE_MB overrides default 256 MiB budget. */
+    assert(!setenv("DISTCCD_CACHE_MB", "16", 1));
+    struct dcc_record_cache *bounded = dcc_file_cache_open(".");
+    assert(bounded && bounded->max_bytes == 16 * 1024 * 1024);
+    dcc_file_cache_close(bounded);
+    assert(!unsetenv("DISTCCD_CACHE_MB"));
     puts("file cache: large idle input, active pins and aggregate eviction passed");
     return 0;
 }

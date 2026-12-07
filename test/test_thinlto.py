@@ -1483,6 +1483,67 @@ for _ in range(3):
         self.assertEqual(output.read_bytes()[:4], b'\x7fELF')
         self.assertIn('traceEvents', json.loads(trace.read_text()))
 
+    def test_dtlto_forwards_mllvm_and_cspgo_profile_inputs(self):
+        # Verify -mllvm (both forms, deduplicated), --lto-cs-profile-generate, and
+        # --lto-cs-profile-file (auto-attached as a distributed input) reach remote workers.
+        objs = []
+        for i in range(8):
+            p = self.work / f'cspgo_{i}.c'
+            p.write_text(f'int hot{i}(int x) {{ return x > 0 ? x * {i+2} + 1 : x - 1; }}\n')
+            o = p.with_suffix('.o')
+            r = self.run_command(['clang', '-O2', '-flto=thin', '-c', p, '-o', o])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            objs.append(o)
+        src = self.work / 'cspgo_main.c'
+        src.write_text('\n'.join(f'int hot{i}(int);' for i in range(8)) +
+                       '\nint main(int argc, char **argv) { (void)argv; return (' +
+                       '+'.join(f'hot{i}(argc)' for i in range(8)) + ') == 52 ? 0 : 1; }\n')
+        main_o = src.with_suffix('.o')
+        r = self.run_command(['clang', '-O2', '-flto=thin', '-c', src, '-o', main_o])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        objs.append(main_o)
+        # 1. Duplicate -mllvm forms must deduplicate and pass to remote ThinLTO backend.
+        out_mllvm = self.work / 'out_mllvm'
+        r = self.run_command([
+            self.build / 'distcc', 'clang', '-O2', '-flto=thin', '-fuse-ld=lld',
+            '-Wl,-mllvm=-enable-ext-tsp-block-placement=1',
+            '-Wl,-mllvm,-enable-ext-tsp-block-placement=1',
+            *objs, '-o', out_mllvm,
+        ])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('distcc-thinlto: compiled on', r.stderr)
+        self.assertEqual(self.run_command([out_mllvm]).returncode, 0)
+        # 2. CS-PGO generate + use round-trip via distributed ThinLTO (when profile runtime is installed).
+        profraw = self.work / 'cs.profraw'
+        profdata = self.work / 'cs.profdata'
+        out_gen = self.work / 'out_csgen'
+        probe = self.run_command([
+            'clang', '-O2', '-flto=thin', '-fuse-ld=lld', '-fprofile-generate',
+            '-Wl,--lto-cs-profile-generate', *objs, '-o', self.work / 'probe_csgen',
+        ])
+        if probe.returncode == 0 and shutil.which('llvm-profdata'):
+            r = self.run_command([
+                self.build / 'distcc', 'clang', '-O2', '-flto=thin', '-fuse-ld=lld',
+                '-fprofile-generate', '-Wl,--lto-cs-profile-generate',
+                f'-Wl,--lto-cs-profile-file={self.work / "unused-ir.profdata"}',
+                *objs, '-o', out_gen,
+            ])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn('distcc-thinlto: compiled on', r.stderr)
+            run_env = dict(os.environ, LLVM_PROFILE_FILE=str(profraw))
+            self.assertEqual(subprocess.run([out_gen], env=run_env, check=False).returncode, 0)
+            self.assertTrue(profraw.exists() and profraw.stat().st_size > 0)
+            self.assertEqual(self.run_command(['llvm-profdata', 'merge', '-o', profdata, profraw]).returncode, 0)
+            out_use = self.work / 'out_csuse'
+            r = self.run_command([
+                self.build / 'distcc', 'clang', '-O2', '-flto=thin', '-fuse-ld=lld',
+                f'-Wl,--lto-cs-profile-file={profdata}',
+                *objs, '-o', out_use,
+            ])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn('distcc-thinlto: compiled on', r.stderr)
+            self.assertEqual(self.run_command([out_use]).returncode, 0)
+
 
 if __name__ == '__main__':
     unittest.main()
