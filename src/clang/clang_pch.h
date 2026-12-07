@@ -52,7 +52,7 @@ namespace dcc_pch {
 
 inline constexpr uint32_t kObsMagic = 0x4F435044u;   // "DPCO"
 inline constexpr uint32_t kMetaMagic = 0x4D435044u;  // "DPCM"
-inline constexpr uint32_t kFormatVersion = 6u;
+inline constexpr uint32_t kFormatVersion = 7u;
 inline constexpr uint32_t kMinBaseSavedMs = 150u;
 inline constexpr uint32_t kMinDirSavedMs = 150u;
 inline constexpr uint32_t kMinChainedDirSavedMs = 1500u;
@@ -922,7 +922,7 @@ public:
         }
     }
 
-    void InclusionDirective(clang::SourceLocation hash_loc, const clang::Token &,
+    void InclusionDirective(clang::SourceLocation hash_loc, const clang::Token &inc_tok,
                             llvm::StringRef file_name, bool is_angled, clang::CharSourceRange,
                             clang::OptionalFileEntryRef file, llvm::StringRef search_path,
                             llvm::StringRef, const clang::Module *, bool module_imported,
@@ -943,6 +943,14 @@ public:
             return;
         }
         if (!in_synth_body || !file) return;
+        // `#include_next` in an absolute-path synthetic root has no CurDir and re-enters
+        // the first search dir (silently skipping the wrapped header via its include guard).
+        if (inc_tok.getIdentifierInfo() && inc_tok.getIdentifierInfo()->getName() == "include_next") {
+            if (file_stack.size() <= 1 || search_path.empty()) { clean = false; return; }
+            FileId tid = fid_of(*file);
+            for (uint16_t anc : file_stack)
+                if (files[anc].id == tid) { clean = false; return; }
+        }
         int from_idx = -1;
         if (auto inc_fe = sm.getFileEntryRefForID(inc_fid)) {
             auto it = file_index.find(fid_of(*inc_fe));
@@ -1557,11 +1565,11 @@ class ObserveCallbacks final : public clang::PPCallbacks {
     clang::Preprocessor &pp;
     std::string cwd;
     std::unordered_set<FileId, FileIdHash> skip_ids;
-    struct Frame { clang::FileID fid; int32_t obs_idx = -1; uint64_t enter_us = 0, child_us = 0; bool tainted = false; };
+    struct Frame { clang::FileID fid; int32_t obs_idx = -1; uint64_t enter_us = 0, child_us = 0; bool tainted = false; bool no_root = false; };
     std::vector<Frame> stack;
     std::unordered_map<FileId, int32_t, FileIdHash> seen;
     std::vector<uint8_t> vis_stack;
-    bool main_entered = false;
+    bool main_entered = false, next_is_include_next = false;
     std::vector<ObsHeader> &out;
 
     uint8_t cur_vis() const {
@@ -1589,7 +1597,9 @@ public:
                     out.push_back({normalize_path(cwd, fe->getName()), id, 0, parent_obs, cur_vis()});
                 }
             }
-            stack.push_back({fid, idx, t, 0, false});
+            bool nr = next_is_include_next || (!stack.empty() && stack.back().no_root);
+            next_is_include_next = false;
+            stack.push_back({fid, idx, t, 0, false, nr});
         } else if (reason == ExitFile && stack.size() > 1) {
             Frame f = stack.back();
             stack.pop_back();
@@ -1598,14 +1608,16 @@ public:
             stack.back().child_us += elapsed;
             if (f.obs_idx >= 0) {
                 auto fe = sm.getFileEntryRefForID(f.fid);
-                if (fe && !f.tainted && pp.getHeaderSearchInfo().isFileMultipleIncludeGuarded(*fe))
+                if (fe && !f.tainted && pp.getHeaderSearchInfo().isFileMultipleIncludeGuarded(*fe)) {
                     out[(size_t)f.obs_idx].self_us = (uint32_t)std::min<uint64_t>(self, UINT32_MAX);
-                else
+                    if (f.no_root) out[(size_t)f.obs_idx].vis_mode |= 0x80u;
+                } else {
                     out[(size_t)f.obs_idx].id = {0, 0};
+                }
             }
         }
     }
-    void InclusionDirective(clang::SourceLocation hash_loc, const clang::Token &,
+    void InclusionDirective(clang::SourceLocation hash_loc, const clang::Token &inc_tok,
                             llvm::StringRef, bool, clang::CharSourceRange,
                             clang::OptionalFileEntryRef, llvm::StringRef, llvm::StringRef,
                             const clang::Module *, bool module_imported,
@@ -1615,8 +1627,13 @@ public:
             auto fid = sm.getFileID(sm.getSpellingLoc(hash_loc));
             if (fid == sm.getMainFileID()) {
                 main_entered = true;
-                stack.push_back({fid, -1, now_us(), 0, false});
+                stack.push_back({fid, -1, now_us(), 0, false, false});
             }
+        }
+        next_is_include_next = false;
+        if (inc_tok.getIdentifierInfo() && inc_tok.getIdentifierInfo()->getName() == "include_next") {
+            if (!stack.empty()) stack.back().no_root = true;
+            next_is_include_next = true;
         }
         if (module_imported) for (auto &f : stack) f.tainted = true;
     }
@@ -2048,11 +2065,13 @@ class Session {
         std::unordered_map<size_t, size_t> ref_to_cand;
         for (size_t i = 0; i < ref.headers.size(); ++i) {
             const auto &h = ref.headers[i];
-            if (!shared.count(h.id) || h.vis_mode > 2) continue;
-            size_t top = i;
+            if (!shared.count(h.id)) continue;
+            int64_t top_i = h.vis_mode <= 2 ? (int64_t)i : -1;
             for (int32_t p = h.parent_idx; p >= 0; p = ref.headers[(size_t)p].parent_idx)
                 if (shared.count(ref.headers[(size_t)p].id) && ref.headers[(size_t)p].vis_mode <= 2)
-                    top = (size_t)p;
+                    top_i = (int64_t)p;
+            if (top_i < 0) continue;
+            size_t top = (size_t)top_i;
             auto [it, ins] = ref_to_cand.try_emplace(top, cands.size());
             if (ins) {
                 const auto &th = ref.headers[top];

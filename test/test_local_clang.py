@@ -1192,6 +1192,20 @@ int main() {
                             '-o', str(self.work / 'packed.o')])
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertNotIn(b'distcc pch: hit', res.stderr)
+        # Wrapper header using #include_next (e.g. stl_wrappers) must not become a broken
+        # absolute-path PCH root that skips the real header.
+        wrap_dir, real_dir = self.work / 'stl_wrap', self.work / 'stl_real'
+        wrap_dir.mkdir(); real_dir.mkdir()
+        (wrap_dir / 'wfun').write_text('#ifndef WRAP_WFUN\n#define WRAP_WFUN\n'
+                                       '#pragma GCC system_header\n#include_next <wfun>\n#endif\n')
+        (real_dir / 'wfun').write_text('#ifndef REAL_WFUN\n#define REAL_WFUN\n'
+                                       'namespace wstd { inline int fn() { return 42; } }\n#endif\n')
+        for i in range(4):
+            ws = self.work / f'wrap{i}.cpp'
+            ws.write_text(f'#include <wfun>\nint wf{i}() {{ return wstd::fn() + {i}; }}\n')
+            res = self.command(['-O2', '-I', str(wrap_dir), '-I', str(real_dir), '-c', str(ws),
+                                '-o', str(self.work / f'wrap{i}.o')])
+            self.assertEqual(res.returncode, 0, res.stderr)
         subprocess.check_call([clangxx, str(self.work / 'conflict.o'), '-o', str(self.work / 'conflict')])
         self.assertEqual(subprocess.run([str(self.work / 'conflict')]).returncode, 0)
         # TU not including shared.h must bypass PCH and keep .d free of phantom headers.
