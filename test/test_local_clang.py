@@ -1206,6 +1206,26 @@ int main() {
             res = self.command(['-O2', '-I', str(wrap_dir), '-I', str(real_dir), '-c', str(ws),
                                 '-o', str(self.work / f'wrap{i}.o')])
             self.assertEqual(res.returncode, 0, res.stderr)
+        # Unguarded #include_next wrapper (e.g. system_wrappers) included twice via an outer header
+        # must NOT falsely invalidate PCH construction (Clang passes empty search_path on guarded skip).
+        (wrap_dir / 'uwrap.h').write_text('#pragma GCC system_header\n#pragma GCC visibility push(default)\n'
+                                          '#include_next <uwrap.h>\n#pragma GCC visibility pop\n')
+        (real_dir / 'uwrap.h').write_text('#ifndef REAL_UWRAP\n#define REAL_UWRAP\n'
+                                          'inline int uwrap_val() { return 11; }\n#endif\n')
+        (self.work / 'outer_wrap.h').write_text('#ifndef OUTER_WRAP\n#define OUTER_WRAP\n'
+                                                '#include <wfun>\n#include <uwrap.h>\n#include <uwrap.h>\n'
+                                                'inline int outer_v() { return wstd::fn() + uwrap_val(); }\n#endif\n')
+        for i in range(4):
+            osrc = self.work / f'ow{i}.cpp'
+            osrc.write_text(f'#include "outer_wrap.h"\nint owf{i}() {{ return outer_v() + {i}; }}\n')
+            res = self.command(['-O2', '-DOUTER_WRAP_GROUP=1', '-I', str(wrap_dir), '-I', str(real_dir), '-c', str(osrc),
+                                '-o', str(self.work / f'ow{i}.o')])
+            self.assertEqual(res.returncode, 0, res.stderr)
+            if i == 2:
+                self.assertIn(b'distcc pch: built', res.stderr)
+                self.assertIn(b'distcc pch: hit dir=', res.stderr)
+            elif i == 3:
+                self.assertIn(b'distcc pch: hit dir=', res.stderr)
         subprocess.check_call([clangxx, str(self.work / 'conflict.o'), '-o', str(self.work / 'conflict')])
         self.assertEqual(subprocess.run([str(self.work / 'conflict')]).returncode, 0)
         # TU not including shared.h must bypass PCH and keep .d free of phantom headers.

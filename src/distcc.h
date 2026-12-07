@@ -387,6 +387,9 @@ int dcc_want_mmap(void);
 struct pollfd;
 /* Optional, immutable during a distributor invocation. Readability cancels all lanes. */
 extern int dcc_client_cancel_fd;
+void dcc_set_thread_cancel_fd(int fd);
+int dcc_get_thread_cancel_fd(void);
+int dcc_thread_cancelled(void);
 int dcc_poll_cancelable(struct pollfd *p, int timeout_ms);
 int dcc_poll_fd(int fd, short events, int timeout);
 int dcc_select_for_write(int fd, int timeout);

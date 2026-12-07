@@ -55,12 +55,12 @@ inline constexpr uint32_t kMetaMagic = 0x4D435044u;  // "DPCM"
 inline constexpr uint32_t kFormatVersion = 7u;
 inline constexpr uint32_t kMinBaseSavedMs = 150u;
 inline constexpr uint32_t kMinDirSavedMs = 150u;
-inline constexpr uint32_t kMinChainedDirSavedMs = 1500u;
+inline constexpr uint32_t kMinChainedDirSavedMs = 600u;
 inline constexpr uint32_t kMaxObsSamples = 8u;
 inline constexpr uint32_t kMaxRefines = 2u;
 inline constexpr uint32_t kBaseRefineMisses = 3u;
 inline constexpr uint32_t kDirRefineMisses = 2u;
-inline constexpr uint64_t kDefaultCacheMb = 1024u;
+inline constexpr uint64_t kDefaultCacheMb = 2048u;
 inline constexpr size_t kMaxRootHeaders = 256u;
 inline constexpr size_t kMaxMetaFiles = 16384u;
 
@@ -844,6 +844,8 @@ class PchBuildCallbacks final : public clang::PPCallbacks {
     std::vector<uint64_t> tmp_ids;
     bool in_synth_body = false;
     int vis_depth = 0;
+    std::vector<uint8_t> pushed_stack;
+    void mark_dirty(const char *why) { if (clean) clean_why = why; clean = false; }
 
     bool is_synth(clang::FileID fid) const {
         return fid.isValid() && fid == pp.getSourceManager().getMainFileID();
@@ -894,6 +896,7 @@ class PchBuildCallbacks final : public clang::PPCallbacks {
 
 public:
     bool clean = true;
+    const char *clean_why = nullptr;
     std::vector<FileVer> files;
     std::vector<FileEdge> file_edges;
     std::vector<uint64_t> initial_macros;
@@ -912,13 +915,18 @@ public:
         if (reason == EnterFile) {
             auto fid = sm.getFileID(loc);
             if (!in_synth_body || is_synth(fid)) return;
+            uint8_t pushed = 0;
             if (auto fe = sm.getFileEntryRefForID(fid)) {
                 int idx = ensure_file(*fe);
-                if (idx >= 0) { file_stack.push_back((uint16_t)idx); local_defs.emplace_back(); }
+                if (idx >= 0) { file_stack.push_back((uint16_t)idx); local_defs.emplace_back(); pushed = 1; }
             }
-        } else if (reason == ExitFile && in_synth_body && !file_stack.empty()) {
-            file_stack.pop_back();
-            local_defs.pop_back();
+            pushed_stack.push_back(pushed);
+        } else if (reason == ExitFile && in_synth_body && !pushed_stack.empty()) {
+            if (pushed_stack.back() && !file_stack.empty()) {
+                file_stack.pop_back();
+                local_defs.pop_back();
+            }
+            pushed_stack.pop_back();
         }
     }
 
@@ -945,11 +953,12 @@ public:
         if (!in_synth_body || !file) return;
         // `#include_next` in an absolute-path synthetic root has no CurDir and re-enters
         // the first search dir (silently skipping the wrapped header via its include guard).
+        // Note: Clang may pass empty search_path when skipping an already-guarded header.
         if (inc_tok.getIdentifierInfo() && inc_tok.getIdentifierInfo()->getName() == "include_next") {
-            if (file_stack.size() <= 1 || search_path.empty()) { clean = false; return; }
-            FileId tid = fid_of(*file);
-            for (uint16_t anc : file_stack)
-                if (files[anc].id == tid) { clean = false; return; }
+            if (pushed_stack.size() <= 1) { mark_dirty("include_next_root"); return; }
+            if (auto cur_fe = sm.getFileEntryRefForID(inc_fid)) {
+                if (fid_of(*file) == fid_of(*cur_fe)) { mark_dirty("include_next_self"); return; }
+            }
         }
         int from_idx = -1;
         if (auto inc_fe = sm.getFileEntryRefForID(inc_fid)) {
@@ -2091,11 +2100,11 @@ class Session {
         });
         uint64_t cand_total_us = 0;
         for (const auto &c : cands) cand_total_us += c.incl_us;
-        uint64_t pct = is_base ? 80ULL : 85ULL;
+        uint64_t pct = is_base ? 75ULL : 85ULL;
         uint64_t target_us = (cand_total_us * pct) / 100ULL;
         uint64_t min_leaf_us = std::max<uint64_t>(is_base ? 40000ULL : 25000ULL,
-                                                  cand_total_us / (is_base ? 32ULL : 48ULL));
-        size_t max_roots = is_base ? 12u : 16u;
+                                                  cand_total_us / (is_base ? 28ULL : 48ULL));
+        size_t max_roots = is_base ? 8u : 16u;
         std::vector<size_t> chosen;
         uint64_t acc_us = 0;
         for (size_t ci : order) {
@@ -2203,7 +2212,9 @@ class Session {
             if (verbose())
                 llvm::errs() << "distcc pch: build failed stem=" << stem << " roots=" << roots.size()
                              << " exec=" << exec_ok << " err=" << has_err
-                             << " clean=" << cb_clean << " files=" << nfiles << "\n";
+                             << " clean=" << cb_clean
+                             << (action.callbacks && action.callbacks->clean_why ? std::string("(") + action.callbacks->clean_why + ")" : "")
+                             << " files=" << nfiles << "\n";
             return false;
         }
 
@@ -2288,7 +2299,7 @@ class Session {
         }
         if (access(fail_path.c_str(), F_OK) == 0) return false;
         ObsData obs;
-        size_t need_samples = (check_shadow || parent_meta) ? 3u : 2u;
+        size_t need_samples = check_shadow ? 3u : 2u;
         if (load_obs(obs_path, obs) && obs.samples.size() >= need_samples) {
             std::vector<RootSpec> roots; uint32_t saved_ms = 0;
             if (select_roots(obs, skip_ids, min_saved_ms(default_min_ms), check_shadow, roots, saved_ms) &&
@@ -2311,12 +2322,22 @@ class Session {
         (void)load_obs(obs_path, obs);
         if (bump_miss) ++obs.miss_count;
         // Avoid letting tiny stub TUs shrink a heavy group's observation intersection.
-        uint64_t my_us = 0;
-        for (const auto &h : headers) my_us += h.self_us;
+        auto sample_us = [](const std::vector<ObsHeader> &hs) {
+            uint64_t sum = 0;
+            for (const auto &h : hs) sum += h.self_us;
+            return sum;
+        };
+        uint64_t my_us = sample_us(headers);
         if (distinct_dirs && !obs.samples.empty()) {
-            uint64_t ref_us = 0;
-            for (const auto &h : obs.samples.front().headers) ref_us += h.self_us;
+            uint64_t ref_us = sample_us(obs.samples.front().headers);
             if (ref_us >= 500000ULL && my_us < ref_us / 4) return;
+            // If early stubs seeded obs before a base PCH exists, replace them when a heavy TU arrives.
+            if (!bump_miss && my_us >= 1000000ULL && my_us >= ref_us * 4 &&
+                access((cache_dir + "/" + stem + ".meta").c_str(), F_OK) != 0) {
+                obs.samples.erase(std::remove_if(obs.samples.begin(), obs.samples.end(),
+                    [&](const ObsSample &s) { return sample_us(s.headers) < my_us / 4; }),
+                    obs.samples.end());
+            }
         }
         for (const auto &s : obs.samples) {
             if (s.file_hash == src_file_hash || (distinct_dirs && !bump_miss && s.dir_hash == src_dir_hash)) {

@@ -103,14 +103,31 @@ int dcc_get_io_timeout(void)
 }
 
 int dcc_client_cancel_fd = -1;
+static _Thread_local int dcc_thread_cancel_fd = -1;
+
+void dcc_set_thread_cancel_fd(int fd) { dcc_thread_cancel_fd = fd; }
+int dcc_get_thread_cancel_fd(void) { return dcc_thread_cancel_fd; }
+
+int dcc_thread_cancelled(void)
+{
+    if (dcc_thread_cancel_fd < 0) return 0;
+    struct pollfd p = {dcc_thread_cancel_fd, POLLIN, 0};
+    return poll(&p, 1, 0) > 0 && (p.revents & POLLIN) != 0;
+}
 
 int dcc_poll_cancelable(struct pollfd *p, int timeout_ms)
 {
-    if (dcc_client_cancel_fd < 0) return poll(p, 1, timeout_ms);
-    struct pollfd pair[] = {*p, {dcc_client_cancel_fd, POLLIN, 0}};
-    int ready = poll(pair, 2, timeout_ms);
-    if (ready > 0 && pair[1].revents) { errno = ECANCELED; return -1; }
-    p->revents = pair[0].revents;
+    struct pollfd fds[3] = {*p};
+    nfds_t n = 1;
+    if (dcc_client_cancel_fd >= 0) fds[n++] = (struct pollfd){dcc_client_cancel_fd, POLLIN, 0};
+    if (dcc_thread_cancel_fd >= 0) fds[n++] = (struct pollfd){dcc_thread_cancel_fd, POLLIN, 0};
+    if (n == 1) return poll(p, 1, timeout_ms);
+    int ready = poll(fds, n, timeout_ms);
+    if (ready > 0) {
+        for (nfds_t i = 1; i < n; ++i)
+            if (fds[i].revents) { errno = ECANCELED; return -1; }
+    }
+    p->revents = fds[0].revents;
     return ready;
 }
 

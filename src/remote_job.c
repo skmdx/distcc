@@ -10,6 +10,8 @@
 #include <pthread.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
 #include <sys/wait.h>
 #include <sys/sendfile.h>
 #include <xxhash.h>
@@ -395,9 +397,32 @@ int dcc_transfer_prepared(struct dcc_job *job, char **files, const char *output,
     for (;;) {
         if ((ret = dcc_broker_acquire(&host, &lease, 1, 0, hint, &queued_fd))) goto done;
         if (!host->tcp_jobs) { ret = EXIT_PROTOCOL_ERROR; goto done; }
+        if (job->dispatched_remote) {
+            int is_remote = host->mode != DCC_MODE_LOCAL;
+            if (is_remote && host->broker_fd >= 0) {
+                struct sockaddr_storage peer_sa, self_sa;
+                socklen_t plen = sizeof(peer_sa), slen = sizeof(self_sa);
+                if (!getpeername(host->broker_fd, (struct sockaddr *)&peer_sa, &plen)) {
+                    if (peer_sa.ss_family == AF_UNIX) is_remote = 0;
+                    else if (!getsockname(host->broker_fd, (struct sockaddr *)&self_sa, &slen) &&
+                             peer_sa.ss_family == self_sa.ss_family) {
+                        if (peer_sa.ss_family == AF_INET &&
+                            ((struct sockaddr_in *)&peer_sa)->sin_addr.s_addr ==
+                            ((struct sockaddr_in *)&self_sa)->sin_addr.s_addr) is_remote = 0;
+                        else if (peer_sa.ss_family == AF_INET6 &&
+                                 !memcmp(&((struct sockaddr_in6 *)&peer_sa)->sin6_addr,
+                                         &((struct sockaddr_in6 *)&self_sa)->sin6_addr,
+                                         sizeof(struct in6_addr))) is_remote = 0;
+                    }
+                }
+            }
+            __atomic_store_n(job->dispatched_remote, is_remote, __ATOMIC_RELEASE);
+        }
         dcc_broker_cpp_done(host);
         ret = dcc_tcp_exchange(host, job, files, NULL, output, NULL, result);
+        if (job->dispatched_remote) __atomic_store_n(job->dispatched_remote, 0, __ATOMIC_RELEASE);
         if (!ret) break;
+        if (dcc_thread_cancelled()) goto done;
         if (job->metadata_published) { dcc_broker_failed(host); goto done; }
         /* A pooled connection can close between acquisition and BEGIN. Job
          * inputs are immutable and no result has been published: retry once

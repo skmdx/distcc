@@ -190,7 +190,7 @@ int dcc_session_call(struct broker_request_hdr *header, struct iovec *parts, siz
         do { sent = sendmsg(fd, &msg, MSG_NOSIGNAL); } while (sent < 0 && errno == EINTR);
         /* A denied peer can close immediately after queuing its error. */
         int read_reply = sent < 0 ? errno == EPIPE || errno == ECONNRESET : mark_queued(queued_fd) == 0;
-        if (read_reply && dcc_client_cancel_fd >= 0) {
+        if (read_reply && (dcc_client_cancel_fd >= 0 || dcc_get_thread_cancel_fd() >= 0)) {
             struct pollfd p = {fd, POLLIN, 0};
             double end = io_timeout ? now_seconds() + io_timeout : 0;
             if (retry.deadline && (!end || retry.deadline < end)) end = retry.deadline;

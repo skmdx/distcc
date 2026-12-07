@@ -61,6 +61,8 @@ struct dcc_job {
     int (*publish_metadata)(void *, struct dcc_named_output *, const char *);
     void *metadata_context;
     int metadata_published;
+    /* Optional client-only flag set to 1 while executing on a non-local peer. */
+    int *dispatched_remote;
 };
 static inline int dcc_job_file(const struct dcc_job_input *in)
 {

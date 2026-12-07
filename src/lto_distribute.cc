@@ -1,9 +1,12 @@
 /* LLVM's DTLTO and offload distributor interface. The coordinator owns the
  * ready queue and snapshots. Threads borrow those snapshots through completion. */
 #include "lto_distribute.hh"
+#include <algorithm>
 #include <array>
 #include <climits>
 #include <atomic>
+#include <chrono>
+#include <memory>
 #include <optional>
 #include <cmath>
 #include <condition_variable>
@@ -261,6 +264,56 @@ struct BackendTemplate {
 // continuation which can enqueue partitions or a newly unblocked merge.
 using Completion = std::function<void()>;
 using Operation = std::function<Completion(int &)>;
+struct HedgeState {
+    Fd primary_cancel, hedge_cancel;
+    int remote = 0;
+    std::atomic<bool> claimed{false};
+    std::atomic<bool> finished{false};
+    bool hedged = false;
+    std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
+    Words args;
+    string output, destination;
+    HedgeState(Words a, string out, string dst)
+        : primary_cancel(eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)),
+          hedge_cancel(eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)),
+          args(std::move(a)), output(std::move(out)), destination(std::move(dst)) {}
+    static void signal(int fd) {
+        if (fd < 0) return;
+        uint64_t one = 1;
+        ssize_t n;
+        do { n = write(fd, &one, sizeof(one)); } while (n < 0 && errno == EINTR);
+    }
+};
+
+static int retry_backend(const Words &args, string *stdout_out = nullptr, string *stderr_out = nullptr);
+static void publish(const fs::path &source, const fs::path &destination);
+
+static bool rewrite_output_arg(Words &args, const string &orig_out, const string &orig_dst, const string &replacement) {
+    auto matches = [&](const string &v) {
+        return v == orig_out || v == orig_dst || fs::weakly_canonical(v) == fs::weakly_canonical(orig_out);
+    };
+    for (size_t i = 1; i < args.size(); ++i) {
+        if (args[i] == "-o" && i + 1 < args.size()) {
+            args[i + 1] = replacement;
+            return true;
+        }
+        if (args[i].rfind("-o", 0) == 0 && args[i].size() > 2 && matches(args[i].substr(2))) {
+            args[i] = "-o" + replacement;
+            return true;
+        }
+    }
+    return false;
+}
+
+static uint64_t hedge_delay_ms() {
+    if (const char *env = getenv("DISTCC_LTO_HEDGE_MS"); env && *env) {
+        char *end = nullptr;
+        unsigned long long v = strtoull(env, &end, 10);
+        if (end != env && !*end) return v;
+    }
+    return 5000;
+}
+
 class Scheduler {
     struct Entry {
         double weight;
@@ -279,8 +332,65 @@ class Scheduler {
     std::queue<Pending> pending;
     std::queue<Completion> done;
     std::vector<std::thread> threads;
+    std::vector<std::shared_ptr<HedgeState>> inflight_hedges;
+    std::vector<std::thread> hedge_threads;
+    size_t active_hedges = 0;
     std::exception_ptr error;
     bool stopping = false;
+    void spawn_hedges(const char *helper, bool verbose) {
+        size_t max_h = std::min<size_t>(4, slots);
+        auto now = std::chrono::steady_clock::now();
+        auto delay = std::chrono::milliseconds(hedge_delay_ms());
+        inflight_hedges.erase(std::remove_if(inflight_hedges.begin(), inflight_hedges.end(),
+            [](const auto &s) { return s->finished.load(std::memory_order_acquire); }),
+            inflight_hedges.end());
+        for (auto &st : inflight_hedges) {
+            if (active_hedges >= max_h || active + active_hedges >= slots) break;
+            if (st->hedged || st->claimed.load(std::memory_order_acquire)) continue;
+            if (!__atomic_load_n(&st->remote, __ATOMIC_ACQUIRE)) continue;
+            if (now - st->started < delay) continue;
+            Words hargs = st->args;
+            string hedge_dst = st->destination + ".distcc-hedge";
+            if (!rewrite_output_arg(hargs, st->output, st->destination, hedge_dst)) {
+                st->hedged = true;
+                continue;
+            }
+            st->hedged = true;
+            ++active_hedges;
+            hedge_threads.emplace_back([this, st, hargs = std::move(hargs), hedge_dst = std::move(hedge_dst), helper, verbose]() {
+                dcc_set_thread_cancel_fd(st->hedge_cancel.fd);
+                string out_buf, err_buf;
+                try {
+                    int rc = retry_backend(hargs, &out_buf, &err_buf);
+                    if (!rc && !cancelling() && !st->claimed.exchange(true, std::memory_order_acq_rel)) {
+                        publish(hedge_dst, st->destination);
+                        HedgeState::signal(st->primary_cancel.fd);
+                        flockfile(stderr);
+                        (void)dcc_writex(STDERR_FILENO, err_buf.data(), err_buf.size());
+                        (void)dcc_writex(STDOUT_FILENO, out_buf.data(), out_buf.size());
+                        if (verbose) fprintf(stderr, "%s: hedged %s locally\n", helper, st->destination.c_str());
+                        funlockfile(stderr);
+                    }
+                } catch (...) {
+                    // Swallow backup failures/cancellations; the primary lane remains authoritative.
+                }
+                unlink(hedge_dst.c_str());
+                dcc_set_thread_cancel_fd(-1);
+                std::lock_guard<std::mutex> hold(lock);
+                --active_hedges;
+                changed.notify_all();
+            });
+        }
+    }
+    void stop_hedges() {
+        std::vector<std::thread> joining;
+        {
+            std::lock_guard<std::mutex> guard(lock);
+            for (auto &st : inflight_hedges) HedgeState::signal(st->hedge_cancel.fd);
+            joining.swap(hedge_threads);
+        }
+        for (auto &t : joining) if (t.joinable()) t.join();
+    }
     void worker() {
         std::unique_lock<std::mutex> guard(lock);
         for (;;) {
@@ -309,9 +419,11 @@ class Scheduler {
 public:
     explicit Scheduler(size_t n) : slots(n) {}
     ~Scheduler() {
+        stop_hedges();
         { std::lock_guard<std::mutex> guard(lock); stopping = true; }
         changed.notify_all();
         for (auto &t : threads) t.join();
+        stop_hedges();
         // A sandboxed linker can submit another description after a failed batch.
         if (error && !interrupted.load(std::memory_order_relaxed)) {
             uint64_t count;
@@ -319,10 +431,14 @@ public:
                 perror("distributor cancellation");
         }
     }
+    void register_hedge(const std::shared_ptr<HedgeState> &st) {
+        std::lock_guard<std::mutex> guard(lock);
+        inflight_hedges.push_back(st);
+    }
     void enqueue(double weight, bool backend, Operation op) {
         ready.push({weight, serial++, backend, std::move(op)});
     }
-    void run() {
+    void run(const char *helper = "distcc-thinlto", bool verbose = false, bool allow_hedge = false) {
         std::unique_lock<std::mutex> guard(lock);
         while (!ready.empty() || active || !done.empty()) {
             check_cancelled();
@@ -333,7 +449,13 @@ public:
                 complete();
             }
             if (ready.empty() && !active) break;
-            if (ready.empty() || active == slots) { changed.wait(guard); continue; }
+            if (ready.empty()) {
+                if (allow_hedge && active < slots) spawn_hedges(helper, verbose);
+                if (allow_hedge) changed.wait_for(guard, std::chrono::milliseconds(250));
+                else changed.wait(guard);
+                continue;
+            }
+            if (active == slots) { changed.wait(guard); continue; }
             auto entry = ready.top();
             ready.pop();
             std::optional<Fd> reader, writer;
@@ -357,6 +479,8 @@ public:
                 guard.lock();
             }
         }
+        guard.unlock();
+        stop_hedges();
         if (error) std::rethrow_exception(error);
     }
 };
@@ -370,7 +494,7 @@ static void local_tool(const string &compiler, char operation, const fs::path &d
     if (status) throw Failure("local LLVM tool failed", status);
 }
 
-static int retry_backend(const Words &args) {
+static int retry_backend(const Words &args, string *stdout_out, string *stderr_out) {
     Fd out(dcc_job_memfd("distcc-backend-stdout")), err(dcc_job_memfd("distcc-backend-stderr"));
     pid_t child = rust::spawn(args, {}, out.fd, err.fd, nullptr, true);
     try {
@@ -390,6 +514,11 @@ static int retry_backend(const Words &args) {
     }
     int ret = rust::collect(child);
     auto diagnostics = rust::contents(err.fd), output = rust::contents(out.fd);
+    if (stdout_out || stderr_out) {
+        if (stdout_out) *stdout_out = std::move(output);
+        if (stderr_out) *stderr_out = std::move(diagnostics);
+        return ret;
+    }
     flockfile(stderr);
     if (dcc_writex(STDERR_FILENO, diagnostics.data(), diagnostics.size()) ||
         dcc_writex(STDOUT_FILENO, output.data(), output.size())) ret = EXIT_IO_ERROR;
@@ -528,11 +657,37 @@ struct Distribution {
         hint.key = key ? key : 1;
         hint.memory_class = dcc_resource_class(&job);
         hint.work_units = std::min<uint64_t>(UINT32_MAX, kind == DCC_JOB_THINLTO ? t.instructions : hint.bytes);
+        std::shared_ptr<HedgeState> hedge;
+        bool can_hedge = !link && t.outputs.size() == 1 && t.destinations.size() == 1 &&
+                         rust::env("DISTCC_FALLBACK") != "0" &&
+                         rust::env("DISTCC_SKIP_LOCAL_RETRY") != "1" &&
+                         rust::env("DISTCC_LTO_HEDGE") != "0";
+        if (can_hedge) {
+            auto h = std::make_shared<HedgeState>(args, t.outputs[0], t.destinations[0]);
+            if (h->primary_cancel.fd >= 0 && h->hedge_cancel.fd >= 0) {
+                hedge = std::move(h);
+                job.dispatched_remote = &hedge->remote;
+                dcc_set_thread_cancel_fd(hedge->primary_cancel.fd);
+                pool.register_hedge(hedge);
+            }
+        }
         dcc_job_result result;
         dcc_job_result_init(&result);
         int ret = dcc_transfer_prepared(&job, snapshots.data(), nullptr, &hint, queued, &result);
         queued = -1;
-        if (!ret && !cancelling()) ret = dcc_finish_file_job(&result, t.outputs.size());
+        if (hedge) dcc_set_thread_cancel_fd(-1);
+        if (!ret && !cancelling()) {
+            if (!hedge || !hedge->claimed.exchange(true, std::memory_order_acq_rel)) {
+                if (hedge) HedgeState::signal(hedge->hedge_cancel.fd);
+                ret = dcc_finish_file_job(&result, t.outputs.size());
+            }
+        } else if (hedge && hedge->claimed.load(std::memory_order_acquire)) {
+            ret = 0;
+        }
+        if (hedge) {
+            HedgeState::signal(hedge->hedge_cancel.fd);
+            hedge->finished.store(true, std::memory_order_release);
+        }
         dcc_job_result_free(&result);
         check_cancelled();
         if (ret && !link && !cancelling() && rust::env("DISTCC_FALLBACK") != "0" && rust::env("DISTCC_SKIP_LOCAL_RETRY") != "1") {
@@ -682,7 +837,10 @@ struct Distribution {
             }
         }
         for (auto &t : tasks) enqueue(std::move(t));
-        pool.run();
+        bool allow_hedge = !link && rust::env("DISTCC_FALLBACK") != "0" &&
+                           rust::env("DISTCC_SKIP_LOCAL_RETRY") != "1" &&
+                           rust::env("DISTCC_LTO_HEDGE") != "0";
+        pool.run(helper, verbose, allow_hedge);
     }
 };
 
