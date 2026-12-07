@@ -1,8 +1,10 @@
-/* Automatic, validated two-tier Clang PCH reuse for local and remote frontends.
+/* Automatic, validated three-tier Clang PCH reuse for local and remote frontends.
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #pragma once
 
 #include "../env.h"
+#include <clang/AST/ASTContext.h>
+#include <clang/AST/DeclCXX.h>
 #include <clang/Basic/FileManager.h>
 #include <clang/Basic/SourceManager.h>
 #include <clang/Basic/Visibility.h>
@@ -27,6 +29,7 @@
 #include <xxhash.h>
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -52,7 +55,7 @@ namespace dcc_pch {
 
 inline constexpr uint32_t kObsMagic = 0x4F435044u;   // "DPCO"
 inline constexpr uint32_t kMetaMagic = 0x4D435044u;  // "DPCM"
-inline constexpr uint32_t kFormatVersion = 7u;
+inline constexpr uint32_t kFormatVersion = 8u;
 inline constexpr uint32_t kMinBaseSavedMs = 150u;
 inline constexpr uint32_t kMinDirSavedMs = 150u;
 inline constexpr uint32_t kMinChainedDirSavedMs = 600u;
@@ -182,7 +185,8 @@ inline int parse_gcc_visibility_pragma(const clang::SourceManager &sm,
 enum class PragmaKind { Unknown, Benign, PushMacro, PopMacro, PushPack, PushPackSet, PopPack, SetPack, ResetPack, Bad };
 
 inline PragmaKind classify_pragma(const clang::SourceManager &sm, clang::SourceLocation loc,
-                                  clang::PragmaIntroducerKind intro, std::string *snippet = nullptr) {
+                                  clang::PragmaIntroducerKind intro, std::string *snippet = nullptr,
+                                  std::string *pack_id = nullptr) {
     bool inv = false;
     const char *p = sm.getCharacterData(sm.getSpellingLoc(loc), &inv);
     if (inv || !p) return PragmaKind::Unknown;
@@ -193,7 +197,7 @@ inline PragmaKind classify_pragma(const clang::SourceManager &sm, clang::SourceL
         llvm::StringRef t = s.ltrim(" \t");
         if (!t.consume_front(tok)) return false;
         if (!t.empty() && t[0] != ' ' && t[0] != '\t' && t[0] != '\r' &&
-            t[0] != '/' && t[0] != '(' && t[0] != '"' && t[0] != ')')
+            t[0] != '/' && t[0] != '(' && t[0] != '"' && t[0] != ')' && t[0] != ',')
             return false;
         s = t;
         return true;
@@ -220,13 +224,27 @@ inline PragmaKind classify_pragma(const clang::SourceManager &sm, clang::SourceL
         line = line.ltrim(" \t");
         if (line.consume_front(")")) return PragmaKind::ResetPack;
         if (word(line, "show")) return PragmaKind::Benign;
+        auto read_ident = [](llvm::StringRef &s, std::string *out) {
+            llvm::StringRef t = s.ltrim(" \t");
+            if (t.empty() || !(std::isalpha((unsigned char)t[0]) || t[0] == '_')) return false;
+            size_t n = 1;
+            while (n < t.size() && (std::isalnum((unsigned char)t[n]) || t[n] == '_')) ++n;
+            if (out) *out = t.take_front(n).str();
+            s = t.drop_front(n);
+            return true;
+        };
         if (word(line, "push")) {
             line = line.ltrim(" \t");
-            return line.consume_front(",") ? PragmaKind::PushPackSet : PragmaKind::PushPack;
+            if (!line.consume_front(",")) return line.consume_front(")") ? PragmaKind::PushPack : PragmaKind::Bad;
+            read_ident(line, pack_id);
+            return PragmaKind::PushPackSet;
         }
         if (word(line, "pop")) {
             line = line.ltrim(" \t");
-            return line.consume_front(")") ? PragmaKind::PopPack : PragmaKind::Bad;
+            if (line.consume_front(")")) return PragmaKind::PopPack;
+            if (line.consume_front(",") && read_ident(line, pack_id) &&
+                line.ltrim(" \t").consume_front(")")) return PragmaKind::PopPack;
+            return PragmaKind::Bad;
         }
         return PragmaKind::SetPack;
     }
@@ -837,6 +855,7 @@ class PchBuildCallbacks final : public clang::PPCallbacks {
     std::unordered_map<FileId, uint16_t, FileIdHash> file_index;
     std::vector<clang::FileEntryRef> file_refs;
     std::set<std::tuple<std::string, std::string, uint8_t>> seen_lookups;
+    std::unordered_set<FileId, FileIdHash> include_next_files;
     std::vector<uint16_t> file_stack;
     std::vector<std::unordered_set<uint64_t>> local_defs;
     std::unordered_set<uint64_t> initial_set;
@@ -905,6 +924,10 @@ public:
     std::vector<DefinedMacro> defined_macros;
     std::vector<IdentBucket> pch_idents;
 
+    int find_file(FileId id) const {
+        auto it = file_index.find(id);
+        return it != file_index.end() ? (int)it->second : -1;
+    }
     PchBuildCallbacks(clang::Preprocessor &pp, std::string cwd,
                       const std::unordered_set<FileId, FileIdHash> &parent_files)
         : pp(pp), cwd(std::move(cwd)), parent_files(parent_files) {}
@@ -954,10 +977,13 @@ public:
         // `#include_next` in an absolute-path synthetic root has no CurDir and re-enters
         // the first search dir (silently skipping the wrapped header via its include guard).
         // Note: Clang may pass empty search_path when skipping an already-guarded header.
-        if (inc_tok.getIdentifierInfo() && inc_tok.getIdentifierInfo()->getName() == "include_next") {
+        bool is_next = inc_tok.getIdentifierInfo() && inc_tok.getIdentifierInfo()->getName() == "include_next";
+        if (is_next) {
             if (pushed_stack.size() <= 1) { mark_dirty("include_next_root"); return; }
             if (auto cur_fe = sm.getFileEntryRefForID(inc_fid)) {
-                if (fid_of(*file) == fid_of(*cur_fe)) { mark_dirty("include_next_self"); return; }
+                FileId cfid = fid_of(*cur_fe);
+                if (fid_of(*file) == cfid) { mark_dirty("include_next_self"); return; }
+                include_next_files.insert(cfid);
             }
         }
         int from_idx = -1;
@@ -965,14 +991,15 @@ public:
             auto it = file_index.find(fid_of(*inc_fe));
             if (it != file_index.end()) from_idx = it->second;
             if (!search_path.empty()) {
-                bool rel = !is_angled &&
+                bool rel = !is_angled && !is_next &&
                     normalize_path(cwd, search_path) ==
                     normalize_path(cwd, llvm::sys::path::parent_path(inc_fe->getName()));
                 if (!rel) {
                     std::string sp = normalize_path(cwd, search_path);
-                    auto key = std::make_tuple(file_name.str(), sp, (uint8_t)is_angled);
+                    uint8_t flags = (is_angled ? 1u : 0u) | (is_next ? 2u : 0u);
+                    auto key = std::make_tuple(file_name.str(), sp, flags);
                     if (seen_lookups.insert(key).second)
-                        lookups.push_back({file_name.str(), std::move(sp), fid_of(*file), (uint8_t)is_angled});
+                        lookups.push_back({file_name.str(), std::move(sp), fid_of(*file), flags});
                 }
             }
         }
@@ -1043,6 +1070,8 @@ public:
         if (vis_depth != 0) clean = false;
         const auto &hs = pp.getHeaderSearchInfo();
         auto &fm = pp.getFileManager();
+        for (auto &lk : lookups)
+            if (include_next_files.count(lk.target)) lk.is_angled |= 4u;
         for (size_t i = 0; i < files.size() && i < file_refs.size(); ++i) {
             files[i].guarded = hs.isFileMultipleIncludeGuarded(file_refs[i]) ? 1 : 0;
             if (auto buf = fm.getBufferForFile(file_refs[i]))
@@ -1139,6 +1168,60 @@ public:
         ci.getPreprocessor().addPPCallbacks(std::move(cb));
         return true;
     }
+    void EndSourceFileAction() override {
+        // Headers declaring only linkage-free aliases (typedef/using/static_assert, e.g. <cstdint>)
+        // cannot change symbol visibility under ambient #pragma GCC visibility push(...).
+        auto &ci = getCompilerInstance();
+        if (callbacks && callbacks->clean && !callbacks->files.empty() && ci.hasASTContext()) {
+            const auto &sm = ci.getSourceManager();
+            size_t nf = callbacks->files.size();
+            std::vector<uint8_t> vis_decl(nf, 0);
+            auto mark_loc = [&](clang::SourceLocation loc) {
+                if (loc.isInvalid()) return;
+                auto fid = sm.getFileID(loc);
+                if (auto fe = sm.getFileEntryRefForID(fid)) {
+                    int idx = callbacks->find_file(fid_of(*fe));
+                    if (idx >= 0) vis_decl[(size_t)idx] = 1;
+                }
+            };
+            std::vector<const clang::DeclContext *> stack{ci.getASTContext().getTranslationUnitDecl()};
+            while (!stack.empty()) {
+                const clang::DeclContext *dc = stack.back();
+                stack.pop_back();
+                for (const clang::Decl *d : dc->decls()) {
+                    if (d->isFromASTFile() || d->isImplicit()) continue;
+                    if (llvm::isa<clang::NamespaceDecl, clang::LinkageSpecDecl, clang::ExternCContextDecl>(d)) {
+                        stack.push_back(llvm::cast<clang::DeclContext>(d));
+                        continue;
+                    }
+                    if (llvm::isa<clang::EmptyDecl, clang::StaticAssertDecl, clang::TypedefNameDecl,
+                                  clang::UsingDecl, clang::UsingShadowDecl, clang::UsingDirectiveDecl,
+                                  clang::NamespaceAliasDecl, clang::PragmaCommentDecl,
+                                  clang::PragmaDetectMismatchDecl>(d))
+                        continue;
+                    clang::SourceLocation loc = d->getLocation();
+                    mark_loc(sm.getExpansionLoc(loc));
+                    mark_loc(sm.getSpellingLoc(loc));
+                }
+            }
+            std::vector<std::vector<uint16_t>> rev(nf);
+            for (const auto &e : callbacks->file_edges)
+                if (e.from < nf && e.to < nf) rev[e.to].push_back(e.from);
+            std::vector<uint16_t> q;
+            for (size_t i = 0; i < nf; ++i) if (vis_decl[i]) q.push_back((uint16_t)i);
+            for (size_t qi = 0; qi < q.size(); ++qi) {
+                for (uint16_t p : rev[q[qi]]) {
+                    if (!vis_decl[p] && callbacks->files[p].vis_sensitive) {
+                        vis_decl[p] = 1;
+                        q.push_back(p);
+                    }
+                }
+            }
+            for (size_t i = 0; i < nf; ++i)
+                if (!vis_decl[i]) callbacks->files[i].vis_sensitive = 0;
+        }
+        clang::GeneratePCHAction::EndSourceFileAction();
+    }
 };
 
 // --- Sound consumer verifier backed by Clang's real Preprocessor (with PCH loaded) ---
@@ -1151,7 +1234,6 @@ public:
 class VerifyPchCallbacks final : public clang::PPCallbacks {
     clang::Preprocessor &pp;
     const MetaData &m;
-    const std::unordered_set<FileId, FileIdHash> *extra_pch_ids;
     std::unordered_map<FileId, uint16_t, FileIdHash> pch_idx;
     std::vector<int16_t> file_to_root;
     std::vector<std::vector<uint16_t>> adj;
@@ -1162,14 +1244,14 @@ class VerifyPchCallbacks final : public clang::PPCallbacks {
     std::unordered_set<uint64_t> all_tested, initial_set, active_macros, dirty;
     std::unordered_map<uint64_t, uint64_t> dirty_idents;
     std::unordered_map<uint64_t, std::string> dirty_names;
-    std::vector<std::unordered_set<uint64_t>> local_added;
     std::vector<uint8_t> file_seen, root_seen, vis_stack;
     std::vector<uint16_t> bfs;
     std::vector<uint64_t> tmp_ids;
     bool main_started = false;
     bool pending_pragma = false, pragma_tainted = false, pack_nondefault = false;
     int push_macro_depth = 0;
-    std::vector<uint8_t> pack_stack;
+    struct PackEntry { std::string id; uint8_t prev; };
+    std::vector<PackEntry> pack_stack;
     std::string pending_pragma_text, tainted_pragma_text;
     uint8_t base_vis;
 
@@ -1326,9 +1408,8 @@ public:
     const char *abort_why = nullptr;
     std::string abort_file, abort_macro;
 
-    VerifyPchCallbacks(clang::Preprocessor &pp, const MetaData &m, uint8_t base_vis,
-                       const std::unordered_set<FileId, FileIdHash> *extra_pch_ids)
-        : pp(pp), m(m), extra_pch_ids(extra_pch_ids), file_to_root(m.files.size(), -1),
+    VerifyPchCallbacks(clang::Preprocessor &pp, const MetaData &m, uint8_t base_vis)
+        : pp(pp), m(m), file_to_root(m.files.size(), -1),
           adj(m.files.size()), tested_range(m.files.size(), {0, 0}), def_by_file(m.files.size()),
           initial_set(m.initial_macros.begin(), m.initial_macros.end()),
           active_macros(m.initial_macros.begin(), m.initial_macros.end()),
@@ -1375,12 +1456,7 @@ public:
             prev_fid.isValid()) {
             // Exited <command line> (including all forced -includes) into the real main file.
             main_started = true;
-            local_added.emplace_back();
-            return;
         }
-        if (!main_started) return;
-        if (reason == EnterFile) local_added.emplace_back();
-        else if (reason == ExitFile && local_added.size() > 1) local_added.pop_back();
     }
 
     void InclusionDirective(clang::SourceLocation hash_loc, const clang::Token &,
@@ -1391,16 +1467,10 @@ public:
         if (aborted) return;
         if (module_imported) { fail("module_import", hash_loc); return; }
         const auto &sm = pp.getSourceManager();
-        if (!main_started && sm.getFileID(sm.getSpellingLoc(hash_loc)) == sm.getMainFileID()) {
+        if (!main_started && sm.getFileID(sm.getSpellingLoc(hash_loc)) == sm.getMainFileID())
             main_started = true;
-            local_added.emplace_back();
-        }
         if (!main_started || !file) return;
         FileId id = fid_of(*file);
-        if (extra_pch_ids && extra_pch_ids->count(id)) {
-            if (brace_depth != 0) fail("non_global_parent", hash_loc, file->getName());
-            return;
-        }
         if (auto it = pch_idx.find(id); it != pch_idx.end() && m.files[it->second].guarded)
             enter_pch(it->second, hash_loc);
     }
@@ -1420,15 +1490,13 @@ public:
         uint64_t h = hash_str(name);
         if (unseen_macro(h)) { fail("def_unseen", tok.getLocation(), name); return; }
         // Identical redefinition of an already-active macro is a preprocessor no-op.
-        if (md && md->getMacroInfo() && md->getPrevious() && md->getPrevious()->getMacroInfo() &&
+        if (md && md->getMacroInfo() && md->getPrevious() && md->getPrevious()->isDefined() &&
+            md->getPrevious()->getMacroInfo() &&
             md->getMacroInfo()->isIdenticalTo(*md->getPrevious()->getMacroInfo(), pp, true))
             return;
         bool tested = all_tested.count(h) != 0;
         uint64_t buckets = pch_ident_buckets(h);
         if (tested || buckets) {
-            if (!dirty.count(h) && !dirty_idents.count(h) && !initial_set.count(h) &&
-                !active_macros.count(h) && !pch_macros.count(h) && !local_added.empty())
-                local_added.back().insert(h);
             if (tested) dirty.insert(h);
             if (buckets) dirty_idents[h] = buckets;
             if (verbose()) dirty_names[h] = name.str();
@@ -1441,7 +1509,7 @@ public:
             return;
         llvm::StringRef name = tok.getIdentifierInfo()->getName();
         uint64_t h = hash_str(name);
-        if (!local_added.empty() && local_added.back().erase(h)) {
+        if (!initial_set.count(h) && !active_macros.count(h) && !pch_macros.count(h)) {
             dirty.erase(h);
             dirty_idents.erase(h);
             return;
@@ -1484,19 +1552,29 @@ public:
         if (d > 0) { vis_stack.push_back(mode); return; }
         if (d < 0) { if (vis_stack.size() > 1) vis_stack.pop_back(); return; }
         if (remaining == 0 || !in_main_phase(loc)) return;
-        std::string snip;
-        switch (classify_pragma(pp.getSourceManager(), loc, intro, verbose() ? &snip : nullptr)) {
+        std::string snip, pack_id;
+        switch (classify_pragma(pp.getSourceManager(), loc, intro, verbose() ? &snip : nullptr, &pack_id)) {
         case PragmaKind::Benign: break;
         case PragmaKind::PushMacro: ++push_macro_depth; break;
         case PragmaKind::PopMacro:
             if (push_macro_depth > 0) --push_macro_depth;
             else { pragma_tainted = true; tainted_pragma_text = std::move(snip); }
             break;
-        case PragmaKind::PushPack: pack_stack.push_back(pack_nondefault ? 1 : 0); break;
-        case PragmaKind::PushPackSet: pack_stack.push_back(pack_nondefault ? 1 : 0); pack_nondefault = true; break;
+        case PragmaKind::PushPack:
+            pack_stack.push_back({std::move(pack_id), pack_nondefault ? (uint8_t)1 : (uint8_t)0}); break;
+        case PragmaKind::PushPackSet:
+            pack_stack.push_back({std::move(pack_id), pack_nondefault ? (uint8_t)1 : (uint8_t)0});
+            pack_nondefault = true; break;
         case PragmaKind::PopPack:
-            if (!pack_stack.empty()) { pack_nondefault = pack_stack.back() != 0; pack_stack.pop_back(); }
-            else { pragma_tainted = true; tainted_pragma_text = std::move(snip); }
+            if (pack_id.empty()) {
+                if (!pack_stack.empty()) { pack_nondefault = pack_stack.back().prev != 0; pack_stack.pop_back(); }
+                else { pragma_tainted = true; tainted_pragma_text = std::move(snip); }
+            } else {
+                size_t pos = pack_stack.size();
+                while (pos > 0 && pack_stack[pos - 1].id != pack_id) --pos;
+                if (pos > 0) { pack_nondefault = pack_stack[pos - 1].prev != 0; pack_stack.resize(pos - 1); }
+                else { pragma_tainted = true; tainted_pragma_text = std::move(snip); }
+            }
             break;
         case PragmaKind::SetPack: pack_nondefault = true; break;
         case PragmaKind::ResetPack: pack_nondefault = false; break;
@@ -1528,17 +1606,15 @@ class VerifyPchAction final : public clang::PreprocessorFrontendAction {
     const MetaData &m;
     std::string pch_path;
     uint8_t base_vis;
-    const std::unordered_set<FileId, FileIdHash> *extra_pch_ids;
 public:
     bool verified = false;
     const char *abort_why = nullptr;
     size_t remaining = 0;
     std::string abort_file, abort_macro;
 
-    VerifyPchAction(const MetaData &m, std::string pch_path, uint8_t base_vis,
-                    const std::unordered_set<FileId, FileIdHash> *extra_pch_ids)
+    VerifyPchAction(const MetaData &m, std::string pch_path, uint8_t base_vis)
         : m(m), pch_path(std::move(pch_path)), base_vis(base_vis),
-          extra_pch_ids(extra_pch_ids), remaining(m.root_ids.size()) {}
+          remaining(m.root_ids.size()) {}
 
     void ExecuteAction() override {
         auto &ci = getCompilerInstance();
@@ -1549,7 +1625,7 @@ public:
         ci.createPCHExternalASTSource(pch_path, clang::DisableValidationForModuleKind::All,
                                       /*AllowPCHWithCompilerErrors=*/false, nullptr, false);
         if (ci.getDiagnostics().hasErrorOccurred()) { abort_why = "pch_load"; return; }
-        auto cb_ptr = std::make_unique<VerifyPchCallbacks>(pp, m, base_vis, extra_pch_ids);
+        auto cb_ptr = std::make_unique<VerifyPchCallbacks>(pp, m, base_vis);
         auto *cb = cb_ptr.get();
         pp.addPPCallbacks(std::move(cb_ptr));
         pp.EnterMainSourceFile();
@@ -1700,12 +1776,12 @@ public:
 class Session {
     clang::CompilerInstance &compiler;
     llvm::ArrayRef<const char *> cc1_args;
-    std::string cwd, cache_dir, main_file, base_key, dir_key, dir_obs_stem;
+    std::string cwd, cache_dir, main_file, base_key, sub_key, dir_key, sub_obs_stem, dir_obs_stem;
     RemoteBridge *remote = nullptr;
     llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> vfs;
 
-    bool active = false, using_base = false, using_dir = false;
-    bool base_missed = false, dir_missed = false;
+    bool active = false, using_base = false, using_sub = false, using_dir = false;
+    bool base_missed = false, sub_missed = false, dir_missed = false;
     uint64_t src_dir_hash = 0, src_file_hash = 0;
     std::optional<clang::Visibility> hoisted_vis;
     std::vector<size_t> hoisted_include_indices;
@@ -1945,7 +2021,7 @@ class Session {
         return true;
     }
 
-    bool verify_meta_files_and_search(const MetaData &m, const std::string &pch_path, bool check_shadow) {
+    bool verify_meta_files(const MetaData &m, const std::string &pch_path) {
         struct stat pst;
         if (stat(pch_path.c_str(), &pst) || !S_ISREG(pst.st_mode) ||
             (uint64_t)pst.st_size != m.pch_size ||
@@ -1969,19 +2045,36 @@ class Session {
             if (!stat_file(f.path, id, sz, mt) || !(id == f.id) || sz != f.size || mt != f.mtime_ns)
                 return false;
         }
-        if (!check_shadow) return true;
+        return true;
+    }
 
+    bool verify_meta_search(const MetaData &m) {
         std::unordered_map<std::string, size_t> c_idx, b_idx;
         for (size_t i = 0; i < consumer_dirs.size(); ++i) c_idx.try_emplace(consumer_dirs[i].path, i);
         for (size_t i = 0; i < m.builder_dirs.size(); ++i) b_idx.try_emplace(m.builder_dirs[i].path, i);
         for (const auto &lk : m.lookups) {
+            bool angled = (lk.is_angled & 1u) != 0;
             auto ci = c_idx.find(lk.search_path);
-            if (ci == c_idx.end()) return false;
+            if (ci == c_idx.end()) {
+                if (lk.is_angled & 6u) return false;
+                // Accept when consumer lacks builder's -I dir (e.g. sibling dir before a symlinked
+                // dist/include dir) iff consumer's first match resolves to the identical FileId.
+                bool matched = false;
+                for (const auto &cd : consumer_dirs) {
+                    auto g = (clang::frontend::IncludeDirGroup)cd.group;
+                    if (angled && g == clang::frontend::Quoted) continue;
+                    if (!dir_may_contain(cd.path, lk.spelling)) continue;
+                    auto oid = quick_stat_id(normalize_path(cd.path, lk.spelling));
+                    if (oid) { matched = (*oid == lk.target); break; }
+                }
+                if (!matched) return false;
+                continue;
+            }
             auto bi = b_idx.find(lk.search_path);
             size_t b_pos = bi != b_idx.end() ? bi->second : SIZE_MAX;
             for (size_t i = 0; i < ci->second; ++i) {
                 auto g = (clang::frontend::IncludeDirGroup)consumer_dirs[i].group;
-                if (lk.is_angled && g == clang::frontend::Quoted) continue;
+                if (angled && g == clang::frontend::Quoted) continue;
                 auto prev = b_idx.find(consumer_dirs[i].path);
                 if (prev != b_idx.end() && prev->second < b_pos) continue;
                 if (!dir_may_contain(consumer_dirs[i].path, lk.spelling)) continue;
@@ -1992,8 +2085,7 @@ class Session {
         return true;
     }
 
-    bool verify_consumer_sound(const MetaData &m, const std::string &pch_path,
-                               const std::unordered_set<FileId, FileIdHash> *extra_pch_ids = nullptr) {
+    bool verify_consumer_sound(const MetaData &m, const std::string &pch_path) {
         auto v_args = filter_cc1_for_pch(cc1_args);
         auto v_inv = std::make_shared<clang::CompilerInvocation>();
         clang::DiagnosticOptions silent_opts;
@@ -2029,7 +2121,7 @@ class Session {
         v_ci.setFileManager(new clang::FileManager(v_inv->getFileSystemOpts(), vfs));
         v_ci.createSourceManager();
 
-        VerifyPchAction action(m, pch_path, effective_base_vis(), extra_pch_ids);
+        VerifyPchAction action(m, pch_path, effective_base_vis());
         bool exec_ok = v_ci.ExecuteAction(action);
         bool ok = exec_ok && action.verified;
         if (verbose()) {
@@ -2140,7 +2232,7 @@ class Session {
         if (flock(lfd, LOCK_EX | LOCK_NB)) return false;
 
         if (!force_rebuild && load_meta(meta_path, meta_out) &&
-            verify_meta_files_and_search(meta_out, pch_path, llvm::StringRef(stem).starts_with("b_")))
+            verify_meta_files(meta_out, pch_path))
             return true;
 
         uint8_t base_vis = effective_base_vis();
@@ -2264,7 +2356,7 @@ class Session {
         return true;
     }
 
-    bool try_tier(const std::string &stem, bool check_shadow, uint32_t default_min_ms,
+    bool try_tier(const std::string &stem, bool check_shadow, size_t need_samples, uint32_t default_min_ms,
                   uint32_t refine_misses, const std::string &parent_pch, const MetaData *parent_meta,
                   const std::unordered_set<FileId, FileIdHash> &skip_ids,
                   MetaData &meta_out, bool &missed_out) {
@@ -2272,24 +2364,25 @@ class Session {
         std::string meta_path = cache_dir + "/" + stem + ".meta";
         std::string fail_path = cache_dir + "/" + stem + ".fail";
         std::string obs_path = cache_dir + "/" + stem + ".obs";
-        const auto *extra = skip_ids.empty() ? nullptr : &skip_ids;
+        auto consumer_ok = [&] {
+            return (!check_shadow || verify_meta_search(meta_out)) &&
+                   verify_consumer_sound(meta_out, pch_path);
+        };
+        bool fresh = load_meta(meta_path, meta_out) && verify_meta_files(meta_out, pch_path);
+        if (fresh && consumer_ok()) return true;
 
-        bool have = load_meta(meta_path, meta_out) &&
-                    verify_meta_files_and_search(meta_out, pch_path, check_shadow);
-        if (have && verify_consumer_sound(meta_out, pch_path, extra)) return true;
-
-        if (have) {
+        if (fresh) {
             missed_out = true;
             ObsData obs;
             if (load_obs(obs_path, obs) && obs.refine_count < kMaxRefines &&
                 obs.miss_count >= refine_misses && obs.samples.size() >= 3) {
                 std::vector<RootSpec> roots; uint32_t saved_ms = 0;
-                uint32_t floor_ms = std::max(min_saved_ms(default_min_ms), meta_out.saved_ms / 2);
+                uint32_t floor_ms = std::max(min_saved_ms(default_min_ms), meta_out.saved_ms / 3);
                 if (select_roots(obs, skip_ids, floor_ms, check_shadow, roots, saved_ms)) {
                     obs.refine_count++; obs.miss_count = 0;
                     write_atomic(obs_path, serialize_obs(obs));
                     if (build_pch(stem, roots, saved_ms, parent_pch, parent_meta, meta_out, true) &&
-                        verify_consumer_sound(meta_out, pch_path, extra)) {
+                        consumer_ok()) {
                         missed_out = false;
                         return true;
                     }
@@ -2299,12 +2392,11 @@ class Session {
         }
         if (access(fail_path.c_str(), F_OK) == 0) return false;
         ObsData obs;
-        size_t need_samples = check_shadow ? 3u : 2u;
         if (load_obs(obs_path, obs) && obs.samples.size() >= need_samples) {
             std::vector<RootSpec> roots; uint32_t saved_ms = 0;
             if (select_roots(obs, skip_ids, min_saved_ms(default_min_ms), check_shadow, roots, saved_ms) &&
                 build_pch(stem, roots, saved_ms, parent_pch, parent_meta, meta_out, false) &&
-                verify_consumer_sound(meta_out, pch_path, extra))
+                consumer_ok())
                 return true;
         }
         return false;
@@ -2376,9 +2468,25 @@ public:
         cache_dir = resolve_cache_dir(explicit_cache_root, client_id);
         if (cache_dir.empty()) return;
         main_file = normalize_path(cwd, compiler.getInvocation().getFrontendOpts().Inputs[0].getFile());
-        src_dir_hash = hash_str(llvm::sys::path::parent_path(main_file));
+        std::string cwd_norm = normalize_path(cwd, ".");
+        llvm::StringRef main_dir = llvm::sys::path::parent_path(main_file);
+        llvm::StringRef unit_dir =
+            !cwd_norm.empty() && llvm::sys::path::filename(cwd_norm) == llvm::sys::path::filename(main_dir)
+                ? llvm::StringRef(cwd_norm)
+                : main_dir;
+        src_dir_hash = hash_str(unit_dir);
         src_file_hash = hash_str(main_file);
         if (!compute_keys()) return;
+        llvm::StringRef parent_dir = llvm::sys::path::parent_path(unit_dir);
+        if (!parent_dir.empty() && parent_dir != unit_dir &&
+            parent_dir != llvm::sys::path::root_path(parent_dir)) {
+            llvm::SHA256 sha;
+            sha.update(base_key);
+            sha.update(llvm::StringRef("\0", 1));
+            sha.update(parent_dir);
+            auto digest = sha.final();
+            sub_key = llvm::toHex(llvm::ArrayRef<uint8_t>(digest.data(), 16), true);
+        }
         active = true;
     }
 
@@ -2388,7 +2496,7 @@ public:
         std::string base_stem = "b_" + base_key;
         std::string base_pch = cache_dir + "/" + base_stem + ".pch";
         MetaData base_meta;
-        bool base_ok = try_tier(base_stem, true, kMinBaseSavedMs, kBaseRefineMisses,
+        bool base_ok = try_tier(base_stem, true, 3u, kMinBaseSavedMs, kBaseRefineMisses,
                                 {}, nullptr, empty, base_meta, base_missed);
 
         std::string parent_tag = "none";
@@ -2401,10 +2509,29 @@ public:
             for (const auto &f : base_meta.files) base_file_ids.insert(f.id);
         }
 
+        if (!sub_key.empty()) {
+            sub_obs_stem = "s_" + sub_key + "_" + parent_tag;
+            std::string sub_pch = cache_dir + "/" + sub_obs_stem + ".pch";
+            MetaData sub_meta;
+            bool sub_ok = try_tier(sub_obs_stem, true, 3u,
+                                   base_ok ? kMinChainedDirSavedMs : kMinDirSavedMs,
+                                   kBaseRefineMisses, base_ok ? base_pch : std::string(),
+                                   base_ok ? &base_meta : nullptr, base_file_ids, sub_meta, sub_missed);
+            if (sub_ok) {
+                using_sub = true; using_base = base_ok;
+                attach_pch(sub_pch, base_ok ? base_pch : std::string());
+                if (verbose())
+                    llvm::errs() << "distcc pch: hit sub=" << sub_obs_stem
+                                 << (base_ok ? " (chained)" : "")
+                                 << " file=" << llvm::sys::path::filename(main_file) << "\n";
+                return;
+            }
+        }
+
         dir_obs_stem = "d_" + dir_key + "_" + parent_tag;
         std::string dir_pch = cache_dir + "/" + dir_obs_stem + ".pch";
         MetaData dir_meta;
-        bool dir_ok = try_tier(dir_obs_stem, false, base_ok ? kMinChainedDirSavedMs : kMinDirSavedMs,
+        bool dir_ok = try_tier(dir_obs_stem, false, 2u, base_ok ? kMinChainedDirSavedMs : kMinDirSavedMs,
                                kDirRefineMisses, base_ok ? base_pch : std::string(),
                                base_ok ? &base_meta : nullptr, base_file_ids, dir_meta, dir_missed);
 
@@ -2432,7 +2559,9 @@ public:
         if (!active || !succeeded || !observer || observer->headers.empty()) return;
         if (compiler.hasDiagnostics() && compiler.getDiagnostics().hasErrorOccurred()) return;
         if (!using_base) update_obs("b_" + base_key, true, base_missed, observer->headers);
-        if (!using_dir && !dir_obs_stem.empty())
+        if (!using_sub && !sub_obs_stem.empty())
+            update_obs(sub_obs_stem, true, sub_missed, observer->headers);
+        if (!using_sub && !using_dir && !dir_obs_stem.empty())
             update_obs(dir_obs_stem, false, dir_missed, observer->headers);
     }
 };

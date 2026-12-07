@@ -1226,6 +1226,118 @@ int main() {
                 self.assertIn(b'distcc pch: hit dir=', res.stderr)
             elif i == 3:
                 self.assertIn(b'distcc pch: hit dir=', res.stderr)
+        # Parent-directory middle tier (s_*) chains on base and hits sibling subdirs on file #1,
+        # while still checking -I header shadowing.
+        sub_inc = self.work / 'sub_inc'
+        sub_inc.mkdir()
+        (sub_inc / 'xend.h').write_text('} // close ns\n')
+        (sub_inc / 'sub_base.h').write_text('#ifndef SUB_BASE_H\n#define SUB_BASE_H\n'
+                                            'namespace xb { inline int sub_base_v() { return 5; }\n'
+                                            '#include "xend.h"\nusing xb::sub_base_v;\n#endif\n')
+        (sub_inc / 'clear_need.h').write_text('#undef NEED_TMP_MACRO\n')
+        (sub_inc / 'sub_mod.h').write_text('#ifndef SUB_MOD_H\n#define SUB_MOD_H\n'
+                                           '#ifdef NEED_TMP_MACRO\ninline int sub_mod_v() { return -1; }\n'
+                                           '#else\ninline int sub_mod_v() { return 17; }\n#endif\n#endif\n')
+        for i in range(4):
+            od = self.work / 'other' / f'd{i}'
+            od.mkdir(parents=True)
+            osrc = od / 'f.cpp'
+            osrc.write_text(f'#include "sub_base.h"\nint sb{i}() {{ return sub_base_v() + {i}; }}\n')
+            res = self.command(['-O2', '-DSUB_TIER_GROUP=1', '-I', str(od), '-I', str(sub_inc),
+                                '-c', str(osrc), '-o', str(od / 'f.o')])
+            self.assertEqual(res.returncode, 0, res.stderr)
+        for idx, name in enumerate(('a', 'b', 'c', 'd', 'e')):
+            md = self.work / 'mod' / name
+            md.mkdir(parents=True)
+            msrc = md / 'f.cpp'
+            msrc.write_text(f'#include "sub_base.h"\n#include "sub_mod.h"\n'
+                            f'int sm_{name}() {{ return sub_base_v() + sub_mod_v() + {idx}; }}\n')
+            res = self.command(['-O2', '-DSUB_TIER_GROUP=1', '-I', str(md), '-I', str(sub_inc),
+                                '-c', str(msrc), '-o', str(md / 'f.o')])
+            self.assertEqual(res.returncode, 0, res.stderr)
+            if idx == 3:
+                self.assertIn(b'distcc pch: built stem=s_', res.stderr)
+                self.assertIn(b'distcc pch: hit sub=s_', res.stderr)
+                self.assertIn(b'(chained)', res.stderr)
+            elif idx == 4:
+                self.assertNotIn(b'distcc pch: built', res.stderr)
+                self.assertIn(b'distcc pch: hit sub=s_', res.stderr)
+                self.assertIn(b'(chained)', res.stderr)
+        sd = self.work / 'mod' / 'shadow'
+        sd.mkdir(parents=True)
+        (sd / 'sub_mod.h').write_text('#ifndef SUB_MOD_H\n#define SUB_MOD_H\n'
+                                      'inline int sub_mod_v() { return 99; }\n#endif\n')
+        ssrc = sd / 'f.cpp'
+        ssrc.write_text('#include "sub_base.h"\n#include "sub_mod.h"\n'
+                        'int main() { return (sub_base_v() + sub_mod_v()) == 104 ? 0 : 1; }\n')
+        res = self.command(['-O2', '-DSUB_TIER_GROUP=1', '-I', str(sd), '-I', str(sub_inc),
+                            '-c', str(ssrc), '-o', str(sd / 'f.o')])
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertNotIn(b'distcc pch: hit sub=', res.stderr)
+        subprocess.check_call([clangxx, str(sd / 'f.o'), '-o', str(sd / 'f')])
+        self.assertEqual(subprocess.run([str(sd / 'f')]).returncode, 0)
+        # Balanced #pragma pack(push, 1)/pop and named push/pop before a PCH root must still hit.
+        bp = self.work / 'mod' / 'f'
+        bp.mkdir(parents=True)
+        bpsrc = bp / 'f.cpp'
+        bpsrc.write_text('#pragma pack(push, 1)\nstruct P1 { char c; int i; };\n#pragma pack(pop)\n'
+                         '#pragma pack(push, cryptoki, 1)\nstruct P2 { char c; int i; };\n'
+                         '#pragma pack(pop, cryptoki)\n'
+                         '#include "sub_base.h"\n#include "sub_mod.h"\n'
+                         'int main() { return (sizeof(P1) == 5 && sizeof(P2) == 5 && '
+                         'sub_base_v() + sub_mod_v() == 22) ? 0 : 1; }\n')
+        res = self.command(['-O2', '-DSUB_TIER_GROUP=1', '-I', str(bp), '-I', str(sub_inc),
+                            '-c', str(bpsrc), '-o', str(bp / 'f.o')])
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn(b'distcc pch: hit sub=s_', res.stderr)
+        subprocess.check_call([clangxx, str(bp / 'f.o'), '-o', str(bp / 'f')])
+        self.assertEqual(subprocess.run([str(bp / 'f')]).returncode, 0)
+        # Symlinked -I directory absent from consumer resolves to the same FileId and must hit without rebuild.
+        sym_dir = self.work / 'mod_sym'
+        sym_dir.mkdir()
+        (sym_dir / 'sub_mod.h').symlink_to(sub_inc / 'sub_mod.h')
+        (sym_dir / 'sub_base.h').symlink_to(sub_inc / 'sub_base.h')
+        (sym_dir / 'xend.h').symlink_to(sub_inc / 'xend.h')
+        (sym_dir / 'clear_need.h').symlink_to(sub_inc / 'clear_need.h')
+        gd = self.work / 'mod' / 'g'
+        gd.mkdir(parents=True)
+        gsrc = gd / 'f.cpp'
+        gsrc.write_text('#include "sub_base.h"\n#define NEED_TMP_MACRO 1\n#include "clear_need.h"\n'
+                        '#define NEED_TMP_MACRO 1\n#include "clear_need.h"\n'
+                        'namespace xuse {\n#include "sub_base.h"\n'
+                        'int xv = 1;\n#include "xend.h"\n'
+                        '#include "sub_mod.h"\nint sm_g() { return sub_mod_v() + xuse::xv; }\n')
+        res = self.command(['-O2', '-DSUB_TIER_GROUP=1', '-I', str(sym_dir),
+                            '-c', str(gsrc), '-o', str(gd / 'f.o')])
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertNotIn(b'distcc pch: built', res.stderr)
+        self.assertIn(b'distcc pch: hit sub=s_', res.stderr)
+        # Re-defining a previously undef'd macro must NOT be treated as an identical redefinition.
+        hd = self.work / 'mod' / 'h'
+        hd.mkdir(parents=True)
+        hsrc = hd / 'f.cpp'
+        hsrc.write_text('#include "sub_base.h"\n#define NEED_TMP_MACRO 1\n#include "clear_need.h"\n'
+                        '#define NEED_TMP_MACRO 1\n#include "sub_mod.h"\n'
+                        'int main() { return sub_mod_v() == -1 ? 0 : 1; }\n')
+        res = self.command(['-O2', '-DSUB_TIER_GROUP=1', '-I', str(sub_inc),
+                            '-c', str(hsrc), '-o', str(hd / 'f.o')])
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertNotIn(b'distcc pch: hit sub=', res.stderr)
+        subprocess.check_call([clangxx, str(hd / 'f.o'), '-o', str(hd / 'f')])
+        self.assertEqual(subprocess.run([str(hd / 'f')]).returncode, 0)
+        # Pure alias header (typedef/using) included under different ambient visibility must still hit.
+        (sub_inc / 'alias_only.h').write_text('#ifndef ALIAS_ONLY_H\n#define ALIAS_ONLY_H\n'
+                                              'typedef int my_i32;\nnamespace ns { using ::my_i32; }\n#endif\n')
+        for i in range(4):
+            asrc = self.work / f'al{i}.cpp'
+            vis = 'default' if i < 3 else 'hidden'
+            asrc.write_text(f'#pragma GCC visibility push({vis})\n#include "alias_only.h"\n'
+                            f'#pragma GCC visibility pop\nns::my_i32 af{i}() {{ return {i}; }}\n')
+            res = self.command(['-O2', '-DALIAS_VIS_GROUP=1', '-I', str(sub_inc),
+                                '-c', str(asrc), '-o', str(self.work / f'al{i}.o')])
+            self.assertEqual(res.returncode, 0, res.stderr)
+            if i == 3:
+                self.assertIn(b'distcc pch: hit dir=', res.stderr)
         subprocess.check_call([clangxx, str(self.work / 'conflict.o'), '-o', str(self.work / 'conflict')])
         self.assertEqual(subprocess.run([str(self.work / 'conflict')]).returncode, 0)
         # TU not including shared.h must bypass PCH and keep .d free of phantom headers.
