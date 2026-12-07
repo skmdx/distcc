@@ -351,7 +351,10 @@ out:
 int dcc_prepare_clang(char ***argv, char ***files)
 {
     int needed = 0;
-    if (!dcc_clang_driver_mode((*argv)[0])) return 0;
+    if (!dcc_clang_driver_mode((*argv)[0]) ||
+        (!dcc_argv_search(*argv + 1, "-c") && !dcc_argv_search(*argv + 1, "-S") &&
+         !dcc_argv_search(*argv + 1, "--compile") && !dcc_argv_search(*argv + 1, "--assemble")))
+        return 0;
     for (char **p = *argv + 1; *p; ++p)
         if (str_endswith(".a", *p) ||
             (str_startswith("-fprofile", *p) && !str_startswith("-fprofile-generate", *p)) ||

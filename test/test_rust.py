@@ -1527,6 +1527,38 @@ extern "C" { fn step(x: u64) -> u64; }
                 self.assertNotIn('Read-only file system', result.stderr)
                 self.assertGreater(log.stat().st_size, 0)
                 self.assertEqual(subprocess.check_output([output], text=True), 'distributed Rust ThinLTO\n')
+        explicit = self.work/'cargo-host-linker'
+        explicit.write_text('#!/bin/sh\neval ${MOZ_CARGO_WRAP_HOST_LD:?} \'"$@"\'\n')
+        explicit.chmod(0o755)
+        explicit_env = dict(env, HOME=str(self.work/'ro-home'),
+                            MOZ_CARGO_WRAP_HOST_LD=f"{shlex.quote(str(self.build/'distcc'))} {shlex.quote(shutil.which('clang'))}")
+        explicit_env.pop('DISTCC_DIR', None)
+        (self.work/'ro-home').mkdir()
+        plain = self.work/'plain-explicit'
+        stub_c = self.work/'stub.c'
+        stub_c.write_text('int distcc_rust_stub(void) { return 0; }\n')
+        stub_o, stub_a = self.work/'stub.o', self.work/'libstub.a'
+        subprocess.run([shutil.which('clang'), '-c', stub_c, '-o', stub_o], check=True)
+        subprocess.run(['ar', 'rcs', stub_a, stub_o], check=True)
+        (self.work/'padding.rs').write_text('// ' + 'x' * 262144)
+        result = self.rust(source, '-Ccodegen-units=1', '-Copt-level=1', '-Clinker='+str(explicit),
+                           '-Clink-arg='+str(stub_a), '-o', plain, env=explicit_env, prefix=prefix)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('distcc-rust: compiled on ', result.stderr)
+        self.assertNotIn('Read-only file system', result.stderr)
+        self.assertNotIn('failed to distribute', result.stderr)
+        self.assertNotIn('failed to start', result.stderr)
+        self.assertEqual(subprocess.check_output([plain], text=True), 'distributed Rust ThinLTO\n')
+        lto_out = self.work/'thin-explicit'
+        result = self.rust(source, '-Ccodegen-units=8', '-Clinker='+str(explicit), '-Clinker-plugin-lto',
+                           '-Clink-arg=-fuse-ld=lld', '-Clink-arg='+str(stub_a), '-o', lto_out,
+                           env=explicit_env, prefix=prefix)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('distcc-rust: compiled on ', result.stderr)
+        self.assertIn('distcc-thinlto: compiled on ', result.stderr)
+        self.assertNotIn('Read-only file system', result.stderr)
+        self.assertNotIn('failed to start', result.stderr)
+        self.assertEqual(subprocess.check_output([lto_out], text=True), 'distributed Rust ThinLTO\n')
 
     def test_single_cgu_thinlto_partitions_with_size_optimization(self):
         clang = shutil.which('clang')

@@ -726,7 +726,14 @@ int finish_links(Result &result, const Invocation &inv, const fs::path &work, co
         Sandbox box(Root::HostWithOutputs);
         auto &cmd = box.args;
         fs::path tools = sysroot / "lib/rustlib" / host / "bin";
-        cmd.insert(cmd.end(), {"--unsetenv", "DISTCC_LOG", "--setenv", "PATH", link_path(tools, inv.linker)});
+        // Confined linkers cannot reach the broker or write $HOME/.distcc when
+        // an environment wrapper invokes distcc by explicit path.
+        cmd.insert(cmd.end(), {"--unsetenv", "DISTCC_LOG", "--setenv", "DISTCC_BROKER", "",
+                               "--dir", "/tmp/.distcc-rust-link",
+                               "--setenv", "DISTCC_DIR", "/tmp/.distcc-rust-link",
+                               "--setenv", "DISTCC_HOSTS", "localhost",
+                               "--setenv", "DISTCC_CLANG_LOCAL", "0",
+                               "--setenv", "PATH", link_path(tools, inv.linker)});
         // Preserve declared inputs and toolchains residing on the shadowed temporary mount.
         auto mounts = inv.search;
         mounts.insert(inv.inputs.begin(), inv.inputs.end());
