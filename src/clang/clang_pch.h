@@ -52,7 +52,7 @@ namespace dcc_pch {
 
 inline constexpr uint32_t kObsMagic = 0x4F435044u;   // "DPCO"
 inline constexpr uint32_t kMetaMagic = 0x4D435044u;  // "DPCM"
-inline constexpr uint32_t kFormatVersion = 5u;
+inline constexpr uint32_t kFormatVersion = 6u;
 inline constexpr uint32_t kMinBaseSavedMs = 150u;
 inline constexpr uint32_t kMinDirSavedMs = 150u;
 inline constexpr uint32_t kMinChainedDirSavedMs = 1500u;
@@ -179,6 +179,67 @@ inline int parse_gcc_visibility_pragma(const clang::SourceManager &sm,
     return 0;
 }
 
+enum class PragmaKind { Unknown, Benign, PushMacro, PopMacro, PushPack, PushPackSet, PopPack, SetPack, ResetPack, Bad };
+
+inline PragmaKind classify_pragma(const clang::SourceManager &sm, clang::SourceLocation loc,
+                                  clang::PragmaIntroducerKind intro, std::string *snippet = nullptr) {
+    bool inv = false;
+    const char *p = sm.getCharacterData(sm.getSpellingLoc(loc), &inv);
+    if (inv || !p) return PragmaKind::Unknown;
+    const char *nl = strchr(p, '\n');
+    llvm::StringRef line = nl ? llvm::StringRef(p, (size_t)(nl - p)) : llvm::StringRef(p);
+    if (snippet) *snippet = line.trim(" \t\r").take_front(48).str();
+    auto word = [](llvm::StringRef &s, llvm::StringRef tok) {
+        llvm::StringRef t = s.ltrim(" \t");
+        if (!t.consume_front(tok)) return false;
+        if (!t.empty() && t[0] != ' ' && t[0] != '\t' && t[0] != '\r' &&
+            t[0] != '/' && t[0] != '(' && t[0] != '"' && t[0] != ')')
+            return false;
+        s = t;
+        return true;
+    };
+    if (intro == clang::PIK__Pragma) {
+        line = line.ltrim(" \t");
+        if (!line.consume_front("_Pragma")) return PragmaKind::Unknown;
+        line = line.ltrim(" \t");
+        if (!line.consume_front("(")) return PragmaKind::Unknown;
+        line = line.ltrim(" \t");
+        if (!line.consume_front("\"")) return PragmaKind::Unknown;
+    } else {
+        line = line.ltrim(" \t#");
+        if (!word(line, "pragma")) return PragmaKind::Unknown;
+    }
+    if (word(line, "once") || word(line, "region") || word(line, "endregion") ||
+        word(line, "mark") || word(line, "message") || word(line, "comment"))
+        return PragmaKind::Benign;
+    if (word(line, "push_macro")) return PragmaKind::PushMacro;
+    if (word(line, "pop_macro")) return PragmaKind::PopMacro;
+    if (word(line, "pack")) {
+        line = line.ltrim(" \t");
+        if (!line.consume_front("(")) return PragmaKind::Bad;
+        line = line.ltrim(" \t");
+        if (line.consume_front(")")) return PragmaKind::ResetPack;
+        if (word(line, "show")) return PragmaKind::Benign;
+        if (word(line, "push")) {
+            line = line.ltrim(" \t");
+            return line.consume_front(",") ? PragmaKind::PushPackSet : PragmaKind::PushPack;
+        }
+        if (word(line, "pop")) {
+            line = line.ltrim(" \t");
+            return line.consume_front(")") ? PragmaKind::PopPack : PragmaKind::Bad;
+        }
+        return PragmaKind::SetPack;
+    }
+    if (word(line, "GCC") || word(line, "clang")) {
+        if (word(line, "system_header") || word(line, "loop")) return PragmaKind::Benign;
+        if (word(line, "diagnostic"))
+            return (word(line, "push") || word(line, "pop") ||
+                    word(line, "ignored") || word(line, "warning"))
+                       ? PragmaKind::Benign : PragmaKind::Bad;
+    }
+    return PragmaKind::Unknown;
+}
+
 // True if `src` contains any non-comment, non-directive tokens at local visibility depth 0.
 // Wrapper headers like `#pragma GCC visibility push(default) / #include_next / pop` return false.
 inline bool has_tokens_at_entry_visibility(llvm::StringRef src) {
@@ -280,6 +341,16 @@ struct DefinedMacro {
     uint8_t is_undef = 0;
 };
 
+struct IdentBucket {
+    uint64_t hash = 0, buckets = 0;
+    bool operator<(const IdentBucket &o) const { return hash < o.hash; }
+};
+
+inline uint64_t file_bucket_bit(size_t fi, size_t nfiles) {
+    unsigned b = nfiles <= 64 ? (unsigned)fi : (unsigned)((fi * 64u) / nfiles);
+    return 1ULL << (b & 63u);
+}
+
 struct ObsHeader {
     std::string path;
     FileId id;
@@ -312,6 +383,7 @@ struct MetaData {
     std::vector<uint64_t> initial_macros;
     std::vector<FileMacro> tested_macros;
     std::vector<DefinedMacro> defined_macros;
+    std::vector<IdentBucket> pch_idents;
 };
 
 struct RemoteBridge {
@@ -578,6 +650,8 @@ inline std::string serialize_meta(const MetaData &m) {
     for (const auto &dm : m.defined_macros) {
         w.pod(dm.hash); w.pod(dm.val_hash); w.pod(dm.file_idx); w.pod(dm.is_undef);
     }
+    w.pod((uint32_t)m.pch_idents.size());
+    for (const auto &ib : m.pch_idents) { w.pod(ib.hash); w.pod(ib.buckets); }
     return w.finish(kMetaMagic);
 }
 
@@ -621,6 +695,9 @@ inline bool load_meta(const std::string &path, MetaData &m) {
     for (auto &dm : m.defined_macros)
         if (!r.pod(dm.hash) || !r.pod(dm.val_hash) || !r.pod(dm.file_idx) || !r.pod(dm.is_undef))
             return false;
+    if (!r.pod(n) || n > 4194304) return false;
+    m.pch_idents.resize(n);
+    for (auto &ib : m.pch_idents) if (!r.pod(ib.hash) || !r.pod(ib.buckets)) return false;
     return r.done();
 }
 
@@ -823,6 +900,7 @@ public:
     std::vector<IncludeLookup> lookups;
     std::vector<FileMacro> tested_macros;
     std::vector<DefinedMacro> defined_macros;
+    std::vector<IdentBucket> pch_idents;
 
     PchBuildCallbacks(clang::Preprocessor &pp, std::string cwd,
                       const std::unordered_set<FileId, FileIdHash> &parent_files)
@@ -963,6 +1041,70 @@ public:
         for (const auto &dm : defined_macros)
             if (exported.count(dm.hash) || initial_set.count(dm.hash)) kept.push_back(dm);
         defined_macros.swap(kept);
+        // Map every live non-conditional identifier/keyword to its 64-bucket file mask so
+        // consumer symbol-renaming macros (e.g. `#define Foo __Foo` before declaring Foo)
+        // bypass unseen headers without false positives on `#if`-only or already-seen ones.
+        const auto &idents = pp.getIdentifierTable();
+        std::unordered_map<uint64_t, uint64_t> ident_map;
+        ident_map.reserve(idents.size());
+        bool any_paste = false;
+        for (size_t i = 0; i < files.size() && i < file_refs.size(); ++i) {
+            auto buf = fm.getBufferForFile(file_refs[i]);
+            if (!buf) continue;
+            llvm::StringRef src = (*buf)->getBuffer();
+            if (src.empty()) continue;
+            uint64_t bit = file_bucket_bit(i, files.size());
+            clang::Lexer lex(clang::SourceLocation(), pp.getLangOpts(),
+                             src.begin(), src.begin(), src.end());
+            clang::Token tok;
+            bool skip_dir = false;
+            for (;;) {
+                bool at_end = lex.LexFromRawLexer(tok);
+                if (tok.is(clang::tok::eof)) break;
+                if (tok.isAtStartOfLine()) {
+                    skip_dir = false;
+                    if (tok.is(clang::tok::hash)) {
+                        if (at_end) break;
+                        at_end = lex.LexFromRawLexer(tok);
+                        if (tok.is(clang::tok::eof)) break;
+                        if (!tok.isAtStartOfLine() && tok.is(clang::tok::raw_identifier)) {
+                            llvm::StringRef kw = tok.getRawIdentifier();
+                            if (kw == "if" || kw == "ifdef" || kw == "ifndef" || kw == "elif" ||
+                                kw == "elifdef" || kw == "elifndef" || kw == "undef" ||
+                                kw == "include" || kw == "include_next" || kw == "else" ||
+                                kw == "endif" || kw == "error" || kw == "warning" || kw == "line")
+                                skip_dir = true;
+                        }
+                        if (at_end) break;
+                        continue;
+                    }
+                }
+                if (!skip_dir) {
+                    if (tok.is(clang::tok::hashhash)) any_paste = true;
+                    else if (tok.is(clang::tok::raw_identifier)) {
+                        llvm::StringRef raw = tok.getRawIdentifier();
+                        if (idents.find(raw) != idents.end()) ident_map[hash_str(raw)] |= bit;
+                    }
+                }
+                if (at_end) break;
+            }
+        }
+        if (any_paste) {
+            std::unordered_set<uint64_t> tested_set;
+            tested_set.reserve(tested_macros.size());
+            for (const auto &tm : tested_macros) tested_set.insert(tm.hash);
+            for (const auto &kv : idents) {
+                if (kv.second->getTokenID() != clang::tok::identifier ||
+                    kv.second->getBuiltinID() != 0 ||
+                    kv.second->getObjCKeywordID() != clang::tok::objc_not_keyword)
+                    continue;
+                uint64_t h = hash_str(kv.getKey());
+                if (!ident_map.count(h) && !tested_set.count(h) && !initial_set.count(h))
+                    ident_map[h] = ~0ULL;
+            }
+        }
+        pch_idents.reserve(ident_map.size());
+        for (const auto &kv : ident_map) pch_idents.push_back({kv.first, kv.second});
     }
 };
 
@@ -1001,12 +1143,17 @@ class VerifyPchCallbacks final : public clang::PPCallbacks {
     struct MacroInfoSummary { uint32_t unseen = 0; uint64_t val_hash = 0; bool unique_val = true; };
     std::unordered_map<uint64_t, MacroInfoSummary> pch_macros;
     std::unordered_set<uint64_t> all_tested, initial_set, active_macros, dirty;
+    std::unordered_map<uint64_t, uint64_t> dirty_idents;
     std::unordered_map<uint64_t, std::string> dirty_names;
     std::vector<std::unordered_set<uint64_t>> local_added;
     std::vector<uint8_t> file_seen, root_seen, vis_stack;
     std::vector<uint16_t> bfs;
     std::vector<uint64_t> tmp_ids;
     bool main_started = false;
+    bool pending_pragma = false, pragma_tainted = false, pack_nondefault = false;
+    int push_macro_depth = 0;
+    std::vector<uint8_t> pack_stack;
+    std::string pending_pragma_text, tainted_pragma_text;
     uint8_t base_vis;
 
     bool in_main_phase(clang::SourceLocation loc) const {
@@ -1017,6 +1164,10 @@ class VerifyPchCallbacks final : public clang::PPCallbacks {
     }
     uint8_t cur_vis() const { return vis_stack.empty() ? base_vis : vis_stack.back(); }
 
+    uint64_t pch_ident_buckets(uint64_t h) const {
+        auto it = std::lower_bound(m.pch_idents.begin(), m.pch_idents.end(), IdentBucket{h, 0});
+        return (it != m.pch_idents.end() && it->hash == h) ? it->buckets : 0ULL;
+    }
     const MacroInfoSummary *unseen_macro(uint64_t h) const {
         if (active_macros.count(h)) return nullptr;
         auto it = pch_macros.find(h);
@@ -1085,6 +1236,12 @@ class VerifyPchCallbacks final : public clang::PPCallbacks {
                 fail("vis_mismatch", loc, m.files[root_fi].path);
                 return;
             }
+            if (pending_pragma) { pragma_tainted = true; tainted_pragma_text = pending_pragma_text; pending_pragma = false; }
+            if (pragma_tainted || pack_nondefault || !pack_stack.empty() || push_macro_depth != 0) {
+                fail("pragma", loc, pragma_tainted ? tainted_pragma_text :
+                     (pack_nondefault || !pack_stack.empty() ? "pack" : "push_macro"));
+                return;
+            }
         }
         bfs.clear();
         if (!file_seen[root_fi]) bfs.push_back(root_fi);
@@ -1096,6 +1253,16 @@ class VerifyPchCallbacks final : public clang::PPCallbacks {
                     auto ni = dirty_names.find(dm);
                     fail("def_tested", loc, ni != dirty_names.end() ? ni->second : std::string());
                     return;
+                }
+            }
+            if (!dirty_idents.empty()) {
+                uint64_t fbit = file_bucket_bit(fi, m.files.size());
+                for (const auto &kv : dirty_idents) {
+                    if (kv.second & fbit) {
+                        auto ni = dirty_names.find(kv.first);
+                        fail("def_ident", loc, ni != dirty_names.end() ? ni->second : std::string());
+                        return;
+                    }
                 }
             }
             file_seen[fi] = 1;
@@ -1232,18 +1399,21 @@ public:
     void MacroDefined(const clang::Token &tok, const clang::MacroDirective *md) override {
         if (aborted || remaining == 0 || !in_main_phase(tok.getLocation()) || !tok.getIdentifierInfo())
             return;
+        llvm::StringRef name = tok.getIdentifierInfo()->getName();
+        uint64_t h = hash_str(name);
+        if (unseen_macro(h)) { fail("def_unseen", tok.getLocation(), name); return; }
         // Identical redefinition of an already-active macro is a preprocessor no-op.
         if (md && md->getMacroInfo() && md->getPrevious() && md->getPrevious()->getMacroInfo() &&
             md->getMacroInfo()->isIdenticalTo(*md->getPrevious()->getMacroInfo(), pp, true))
             return;
-        llvm::StringRef name = tok.getIdentifierInfo()->getName();
-        uint64_t h = hash_str(name);
-        if (unseen_macro(h)) { fail("def_unseen", tok.getLocation(), name); return; }
-        if (all_tested.count(h)) {
-            if (!dirty.count(h) && !initial_set.count(h) && !active_macros.count(h) && !pch_macros.count(h) &&
-                !local_added.empty())
+        bool tested = all_tested.count(h) != 0;
+        uint64_t buckets = pch_ident_buckets(h);
+        if (tested || buckets) {
+            if (!dirty.count(h) && !dirty_idents.count(h) && !initial_set.count(h) &&
+                !active_macros.count(h) && !pch_macros.count(h) && !local_added.empty())
                 local_added.back().insert(h);
-            dirty.insert(h);
+            if (tested) dirty.insert(h);
+            if (buckets) dirty_idents[h] = buckets;
             if (verbose()) dirty_names[h] = name.str();
         }
     }
@@ -1254,9 +1424,14 @@ public:
             return;
         llvm::StringRef name = tok.getIdentifierInfo()->getName();
         uint64_t h = hash_str(name);
-        if (!local_added.empty() && local_added.back().erase(h)) { dirty.erase(h); return; }
+        if (!local_added.empty() && local_added.back().erase(h)) {
+            dirty.erase(h);
+            dirty_idents.erase(h);
+            return;
+        }
         // #undef of an already-undefined macro is a preprocessor no-op.
-        if (!md.getMacroInfo() && !dirty.count(h) && !active_macros.count(h) && !unseen_macro(h))
+        if (!md.getMacroInfo() && !dirty.count(h) && !dirty_idents.count(h) &&
+            !active_macros.count(h) && !unseen_macro(h))
             return;
         if (unseen_macro(h)) { fail("undef_unseen", tok.getLocation(), name); return; }
         if (all_tested.count(h)) {
@@ -1284,13 +1459,49 @@ public:
     void Elif(clang::SourceLocation l, clang::SourceRange r, ConditionValueKind, clang::SourceLocation) override {
         check_expr(l, r);
     }
-    void PragmaDirective(clang::SourceLocation loc, clang::PragmaIntroducerKind) override {
+    void PragmaDirective(clang::SourceLocation loc, clang::PragmaIntroducerKind intro) override {
         if (aborted) return;
+        if (pending_pragma) { pragma_tainted = true; tainted_pragma_text = pending_pragma_text; pending_pragma = false; }
         uint8_t mode = 0;
         int d = parse_gcc_visibility_pragma(pp.getSourceManager(), loc, mode);
-        if (d > 0) vis_stack.push_back(mode);
-        else if (d < 0 && vis_stack.size() > 1) vis_stack.pop_back();
+        if (d > 0) { vis_stack.push_back(mode); return; }
+        if (d < 0) { if (vis_stack.size() > 1) vis_stack.pop_back(); return; }
+        if (remaining == 0 || !in_main_phase(loc)) return;
+        std::string snip;
+        switch (classify_pragma(pp.getSourceManager(), loc, intro, verbose() ? &snip : nullptr)) {
+        case PragmaKind::Benign: break;
+        case PragmaKind::PushMacro: ++push_macro_depth; break;
+        case PragmaKind::PopMacro:
+            if (push_macro_depth > 0) --push_macro_depth;
+            else { pragma_tainted = true; tainted_pragma_text = std::move(snip); }
+            break;
+        case PragmaKind::PushPack: pack_stack.push_back(pack_nondefault ? 1 : 0); break;
+        case PragmaKind::PushPackSet: pack_stack.push_back(pack_nondefault ? 1 : 0); pack_nondefault = true; break;
+        case PragmaKind::PopPack:
+            if (!pack_stack.empty()) { pack_nondefault = pack_stack.back() != 0; pack_stack.pop_back(); }
+            else { pragma_tainted = true; tainted_pragma_text = std::move(snip); }
+            break;
+        case PragmaKind::SetPack: pack_nondefault = true; break;
+        case PragmaKind::ResetPack: pack_nondefault = false; break;
+        case PragmaKind::Bad:
+            pragma_tainted = true; tainted_pragma_text = std::move(snip); break;
+        case PragmaKind::Unknown:
+            pending_pragma = true; pending_pragma_text = std::move(snip); break;
+        }
     }
+    void PragmaDiagnosticPush(clang::SourceLocation, llvm::StringRef) override { pending_pragma = false; }
+    void PragmaDiagnosticPop(clang::SourceLocation, llvm::StringRef) override { pending_pragma = false; }
+    void PragmaDiagnostic(clang::SourceLocation, llvm::StringRef, clang::diag::Severity sev, llvm::StringRef) override {
+        if (sev == clang::diag::Severity::Ignored || sev == clang::diag::Severity::Warning ||
+            sev == clang::diag::Severity::Remark) pending_pragma = false;
+        else { pragma_tainted = true; pending_pragma = false; }
+    }
+    void PragmaComment(clang::SourceLocation, const clang::IdentifierInfo *, llvm::StringRef) override { pending_pragma = false; }
+    void PragmaMark(clang::SourceLocation, llvm::StringRef) override { pending_pragma = false; }
+    void PragmaMessage(clang::SourceLocation, llvm::StringRef, PragmaMessageKind, llvm::StringRef) override { pending_pragma = false; }
+    void PragmaWarning(clang::SourceLocation, PragmaWarningSpecifier, llvm::ArrayRef<int>) override { pending_pragma = false; }
+    void PragmaWarningPush(clang::SourceLocation, int) override { pending_pragma = false; }
+    void PragmaWarningPop(clang::SourceLocation) override { pending_pragma = false; }
     void moduleImport(clang::SourceLocation l, clang::ModuleIdPath, const clang::Module *) override {
         fail("module_import", l);
     }
@@ -2008,6 +2219,8 @@ class Session {
         m.tested_macros.erase(std::unique(m.tested_macros.begin(), m.tested_macros.end()),
                               m.tested_macros.end());
         m.defined_macros = std::move(action.callbacks->defined_macros);
+        m.pch_idents = std::move(action.callbacks->pch_idents);
+        std::sort(m.pch_idents.begin(), m.pch_idents.end());
 
         if (!write_atomic(meta_path, serialize_meta(m))) { unlink(pch_path.c_str()); return false; }
         unlink(fail_path.c_str());

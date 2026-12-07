@@ -1168,6 +1168,30 @@ int main() {
                             '-o', str(self.work / 'conflict.o')])
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertNotIn(b'distcc pch: hit', res.stderr)
+        # Symbol-renaming macro (not #ifdef-tested in header, e.g. nssrenam.h) must bypass PCH.
+        rename_src = self.work / 'rename.cpp'
+        rename_src.write_text('#define shared_val __renamed_shared_val\n#include "shared.h"\n'
+                              'int call_renamed() { return __renamed_shared_val(); }\n')
+        res = self.command(['-O2', '-include', str(hidden), '-c', str(rename_src),
+                            '-o', str(self.work / 'rename.o')])
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertNotIn(b'distcc pch: hit', res.stderr)
+        # Scoped macro matching a PCH identifier (#define + #undef before #include) still hits.
+        scoped = self.work / 'scoped.cpp'
+        scoped.write_text('#define shared_val tmp_val\n#undef shared_val\n#include "shared.h"\n'
+                          'int call_scoped() { return shared_val(); }\n')
+        res = self.command(['-O2', '-include', str(hidden), '-c', str(scoped),
+                            '-o', str(self.work / 'scoped.o')])
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn(b'distcc pch: hit dir=', res.stderr)
+        # State-altering #pragma pack before PCH root must bypass PCH.
+        packed = self.work / 'packed.cpp'
+        packed.write_text('#pragma pack(push, 1)\n#include "shared.h"\n#pragma pack(pop)\n'
+                          'int call_packed() { return shared_val(); }\n')
+        res = self.command(['-O2', '-include', str(hidden), '-c', str(packed),
+                            '-o', str(self.work / 'packed.o')])
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertNotIn(b'distcc pch: hit', res.stderr)
         subprocess.check_call([clangxx, str(self.work / 'conflict.o'), '-o', str(self.work / 'conflict')])
         self.assertEqual(subprocess.run([str(self.work / 'conflict')]).returncode, 0)
         # TU not including shared.h must bypass PCH and keep .d free of phantom headers.
