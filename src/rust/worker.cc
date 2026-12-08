@@ -78,7 +78,7 @@ string cached_identity(const fs::path &path, XXH128_hash_t key, string &features
         }
     string id;
     try {
-        auto report = query(path, "-vV");
+        auto report = query_identity(path);
         compiler_key(report); // Validate the identity before caching it.
         // A compiler can start successfully but fault during LLVM codegen.
         Work probe(fs::temp_directory_path());

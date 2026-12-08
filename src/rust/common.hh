@@ -4,6 +4,7 @@
 #include "affinity.hh"
 #include <algorithm>
 #include <cerrno>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -174,16 +175,29 @@ inline int run(const Words &cmd, const Env &environment, int out, int err,
                const std::vector<int> *inherited = nullptr, const fs::path &executable = {}) {
     return collect(spawn(cmd, environment, out, err, inherited, false, executable));
 }
-inline string query(const fs::path &compiler, const string &flag) {
+inline string query(const fs::path &compiler, const Words &flags) {
     Fd output(dcc_job_memfd("rustc-query"));
     auto cmd = compiler_command(compiler);
-    cmd.push_back(flag);
+    cmd.insert(cmd.end(), flags.begin(), flags.end());
     if (run(cmd, {}, output.fd, 2))
         throw Local("compiler discovery failed");
     auto value = contents(output.fd);
     if (!value.empty() && value.back() == '\n')
         value.pop_back();
     return value;
+}
+inline string query(const fs::path &compiler, const string &flag) {
+    return query(compiler, Words{flag});
+}
+inline string hex64(uint64_t value) {
+    char buf[17];
+    snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(value));
+    return buf;
+}
+inline string query_identity(const fs::path &compiler) {
+    auto report = query(compiler, "-vV");
+    auto codegen = query(compiler, Words{"-C", "help"});
+    return report + "\ncodegen-options: " + hex64(XXH3_64bits(codegen.data(), codegen.size()));
 }
 inline string affinity_key() {
     auto mask = affinity();
@@ -205,7 +219,7 @@ inline string llvm_abi(const string &version) {
 }
 inline string identity(const string &report) {
     return report.substr(0, report.find('\n')) + "\n" + field(report, "commit-hash: ") + "\n" +
-           llvm_abi(field(report, "LLVM version: "));
+           llvm_abi(field(report, "LLVM version: ")) + "\n" + field(report, "codegen-options: ");
 }
 inline uint64_t compiler_key(const string &report) {
     auto key = identity(report) + '\n' + field(report, "host: ");

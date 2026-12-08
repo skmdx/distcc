@@ -1207,8 +1207,8 @@ int distributed(Invocation &inv, char **original, const Words &args, const State
     hint.memory_class = dcc_resource_class(&job);
     bool small = small_crate(inv.source, hint.bytes);
     States tool = {{exe, metadata(exe)}};
-    string info = memo("compiler:" + profile_context(exe), tool,
-                       [&] { return query(exe, "-vV") + '\0' + query(exe, "--print=sysroot"); });
+    string info = memo("compiler-v2:" + profile_context(exe), tool,
+                       [&] { return query_identity(exe) + '\0' + query(exe, "--print=sysroot"); });
     auto separator = info.find('\0');
     if (separator == string::npos)
         throw std::runtime_error("invalid Rust compiler memo");

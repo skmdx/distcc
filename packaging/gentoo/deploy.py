@@ -380,7 +380,8 @@ def with_stats(hostspec):
 
 def rust_compiler_key(slot):
     identity = slot['identity']
-    report = '\n'.join((identity['version'], identity['commit'], llvm_abi(identity['llvm']), slot['host']))
+    report = '\n'.join((identity['version'], identity['commit'], llvm_abi(identity['llvm']),
+                        identity['codegen'], slot['host']))
     return xxhash.xxh3_64_hexdigest(report.encode())
 
 

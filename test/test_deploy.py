@@ -63,7 +63,12 @@ class RustDistributionTest(unittest.TestCase):
             for slot in slots:
                 (slot/'bin').mkdir(parents=True)
                 compiler = slot/'bin/rustc'
-                compiler.write_text('#!/bin/sh\nprintf "rustc test\\ncommit-hash: commit\\nhost: arch\\nLLVM version: llvm\\n"\n')
+                extra = '    -C cs-profile-generate=val\n' if 'native' in slot.name else ''
+                compiler.write_text(
+                    '#!/bin/sh\n'
+                    'if [ "$1" = -C ] && [ "$2" = help ]; then printf "    -C opt-level=val\\n' + extra.replace('\n', '\\n') + '"; exit 0; fi\n'
+                    'printf "rustc test\\ncommit-hash: commit\\nhost: arch\\nLLVM version: llvm\\n"\n'
+                )
                 compiler.chmod(0o700)
             def paths(pattern):
                 if pattern.startswith('/usr/lib'):
@@ -85,6 +90,8 @@ class RustDistributionTest(unittest.TestCase):
             self.assertEqual([info['root'] for info in inventory],
                              [str(slots[0]), str(slots[1])])
             self.assertEqual(inventory[0]['identity']['commit'], 'commit')
+            self.assertRegex(inventory[0]['identity']['codegen'], r'^[0-9a-f]{16}$')
+            self.assertNotEqual(inventory[0]['identity']['codegen'], inventory[1]['identity']['codegen'])
             self.assertEqual([item['name'] for item in inventory[0]['runtime']],
                              ['libdependency.so', 'ld.so'])
             self.assertEqual(inventory[0]['runtime'], inventory[1]['runtime'])
@@ -94,20 +101,22 @@ class RustDistributionTest(unittest.TestCase):
         wide = cpu('processor: 0\nflags: sse sse4a\n\nprocessor: 1\nflags: sse')
         narrow = cpu('processor: 0\nflags: sse')
         targets = [dict(name=str(i)) for i in range(4)]
-        slot = dict(host='triple', identity=dict(version='rustc', commit='a', llvm='23.1'), digest='a'*64)
+        slot = dict(host='triple', identity=dict(version='rustc', commit='a', llvm='23.1', codegen='0'*16),
+                    digest='a'*64)
+        unpatched = dict(slot, identity=slot['identity'] | dict(codegen='1'*16), digest='c'*64)
         systems = [dict(cpu=wide, slots=[slot]), dict(cpu=narrow, slots=[]),
-                   dict(cpu=cpu('processor: 0\nflags: sse4a sse'), slots=[]),
+                   dict(cpu=cpu('processor: 0\nflags: sse4a sse'), slots=[unpatched]),
                    dict(cpu=cpu('processor: 0\nflags: sse4a sse\n\nprocessor: 1'), slots=[])]
         jobs = deploy.rust_copies(targets, systems)
         self.assertEqual(jobs[slot['digest']][2], [targets[2]])
-        systems[2]['slots'].append(dict(slot, digest='b'*64))
+        systems[2]['slots'] = [dict(slot, digest='b'*64)]
         self.assertEqual(deploy.rust_copies(targets, systems), {})
 
     def test_distribution_checks_before_copy_and_publishes_after_verification(self):
         targets = [dict(name=name, temporary='work') for name in ('source', 'compatible', 'incompatible')]
         barrier = threading.Barrier(3, timeout=5)
         digest = 'a'*64
-        slot = dict(host='triple', identity=dict(version='v', commit='h', llvm='23.1'),
+        slot = dict(host='triple', identity=dict(version='v', commit='h', llvm='23.1', codegen='0'*16),
                     digest=digest, root='/rust', runtime=[dict(name='ld.so', path='/lib/ld.so')])
         for ready, works in ((True, True), (False, True), (False, False)):
             calls = []
@@ -139,7 +148,7 @@ class RustDistributionTest(unittest.TestCase):
 
     def test_validation_checks_each_client_against_actual_worker_offers(self):
         targets = [dict(name=name, temporary='work', server_hosts=name) for name in ('a', 'b', 'c')]
-        identity = dict(version='rustc vendor', commit='hash', llvm='23.1.5')
+        identity = dict(version='rustc vendor', commit='hash', llvm='23.1.5', codegen='0'*16)
         slot = dict(root='/rust', digest='a'*64, host='same-triple', identity=identity)
         requirement = ('23.1', 'x86-64')
         def key(**changes):
@@ -148,6 +157,7 @@ class RustDistributionTest(unittest.TestCase):
         self.assertEqual(key(llvm='23.1.5+libcxx'), key())
         self.assertNotEqual(key(llvm='23.2.0'), key())
         self.assertNotEqual(key(version='rustc other vendor'), key())
+        self.assertNotEqual(key(codegen='1'*16), key())
         offers = {'a': ({key(llvm='23.1.6')}, {requirement}),
                   'b': ({'1234567890abcdef'}, {requirement}), 'c': (set(), set())}
         inventory = [(targets[0], [slot]), (targets[1], [slot]), (targets[2], [])]

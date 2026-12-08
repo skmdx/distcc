@@ -15,6 +15,7 @@ import struct
 import sys
 import time
 import unittest
+import xxhash
 from contextlib import ExitStack
 from unittest.mock import patch
 import test_tcp_jobs as tcp
@@ -72,7 +73,10 @@ class RustTest(BrokerTestCase):
     def version(self, compiler):
         report = subprocess.check_output([compiler, '-vV'], text=True).splitlines()
         fields = dict(line.split(': ', 1) for line in report[1:] if ': ' in line)
-        return '\n'.join((report[0], fields['commit-hash'], '.'.join(fields['LLVM version'].split('.')[:2])))
+        codegen = subprocess.check_output([compiler, '-C', 'help']).removesuffix(b'\n')
+        return '\n'.join((report[0], fields['commit-hash'],
+                          '.'.join(fields['LLVM version'].split('.')[:2]),
+                          xxhash.xxh3_64_hexdigest(codegen)))
 
     def wire_plan(self, source, *, flags=(), requested=None, logical=None, extra=(), host='', crate_types='rlib'):
         """A real rustc closure for tests which hold or alter an individual TCP transaction."""
@@ -716,6 +720,26 @@ extern "C" { fn step(x: u64) -> u64; }
         self.assertIn('distcc-rust: compiled on', result.stderr)
         self.assertEqual(subprocess.check_output([output], text=True), 'patch\n')
 
+    def test_whole_crate_rejects_codegen_option_mismatch(self):
+        codegen = subprocess.check_output([self.rustc, '-C', 'help'], text=True)
+        compiler = self.work/'rustc'
+        compiler.write_text('#!/bin/sh\nif [ "$1" = -C ] && [ "$2" = help ]; then printf "%s    -C custom-opt=val\\n" ' +
+                            shlex.quote(codegen) + '; else exec ' + shlex.quote(self.rustc) + ' "$@"; fi\n')
+        compiler.chmod(0o755)
+        self.rustc = str(compiler)
+        source = self.work/'lib.rs'
+        source.write_text('pub fn answer() -> u32 { 42 }')
+        output = self.work/'libsample.rmeta'
+        result = self.rust('--crate-type=rlib', '--emit=metadata', source, '-o', output)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('local: worker has no matching Rust toolchain', result.stderr)
+        self.assertNotIn('distcc-rust: compiled on', result.stderr)
+        self.assertTrue(output.stat().st_size)
+        status, err, outputs = self.raw_compile(source, requested=self.version(compiler))
+        self.assertEqual(status, 121, err)
+        self.assertIn('worker has no matching Rust toolchain', err)
+        self.assertFalse(outputs)
+
     def test_host_feature_capture_respects_the_allowed_cores(self):
         cpus = sorted(os.sched_getaffinity(0))[:3]
         if len(cpus) < 2:
@@ -866,7 +890,7 @@ extern "C" { fn step(x: u64) -> u64; }
         if not other:
             self.skipTest('requires a second installed Rust build for the same triple')
         def key(version):
-            identity = dict(zip(('version', 'commit', 'llvm'), version.splitlines(), strict=True))
+            identity = dict(zip(('version', 'commit', 'llvm', 'codegen'), version.splitlines(), strict=True))
             return deploy['rust_compiler_key'](dict(identity=identity, host=host))
         self.restart_server(self.build/'distccd', DISTCCD_RUSTC=str(other))
         self.addCleanup(self.restart_server, self.build/'distccd')

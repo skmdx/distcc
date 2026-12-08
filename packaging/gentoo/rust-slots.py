@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import xxhash
 
 
 def cpu_features(cpuinfo):
@@ -37,10 +38,12 @@ def inventory(temporary):
         if root.name.startswith('rust-distcc-') or not compile_probe([compiler], temporary):
             continue
         version = subprocess.check_output([compiler, '-vV'], text=True)
+        codegen = subprocess.check_output([compiler, '-C', 'help']).removesuffix(b'\n')
         lines = version.splitlines()
         fields = dict(line.split(': ', 1) for line in lines[1:] if ': ' in line)
         host = fields['host']
-        identity = dict(version=lines[0], commit=fields['commit-hash'], llvm=fields['LLVM version'])
+        identity = dict(version=lines[0], commit=fields['commit-hash'], llvm=fields['LLVM version'],
+                        codegen=xxhash.xxh3_64_hexdigest(codegen))
         # Preserve the resolved dependency closure and its ELF loader together.
         # Mixing a system-LLVM build with a peer's C++ or libc runtime is not a
         # portable toolchain, even when rustc -vV happens to start successfully.
