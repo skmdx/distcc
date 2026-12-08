@@ -1552,9 +1552,14 @@ extern "C" { fn step(x: u64) -> u64; }
                 self.assertGreater(log.stat().st_size, 0)
                 self.assertEqual(subprocess.check_output([output], text=True), 'distributed Rust ThinLTO\n')
         explicit = self.work/'cargo-host-linker'
-        explicit.write_text('#!/bin/sh\neval ${MOZ_CARGO_WRAP_HOST_LD:?} \'"$@"\'\n')
+        explicit.write_text('#!/bin/sh\nset -e\ntest -z "${TMP:-}${TEMP:-}${TEMPDIR:-}"\n'
+                            'tmp=$(mktemp "${TMPDIR:?}/link.XXXXXX")\nrm -f "$tmp"\n'
+                            'eval ${MOZ_CARGO_WRAP_HOST_LD:?} \'"$@"\'\n')
         explicit.chmod(0o755)
+        ro_tmp = self.work/'ro-tmp'
+        ro_tmp.mkdir()
         explicit_env = dict(env, HOME=str(self.work/'ro-home'),
+                            TMPDIR=str(ro_tmp), TMP=str(ro_tmp), TEMP=str(ro_tmp), TEMPDIR=str(ro_tmp),
                             MOZ_CARGO_WRAP_HOST_LD=f"{shlex.quote(str(self.build/'distcc'))} {shlex.quote(shutil.which('clang'))}")
         explicit_env.pop('DISTCC_DIR', None)
         (self.work/'ro-home').mkdir()
