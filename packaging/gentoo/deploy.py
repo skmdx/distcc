@@ -267,6 +267,23 @@ def install(target, version, work):
     print(f'{name}: installed', flush=True)
 
 
+def ensure_world_selected(target, work):
+    """Keep unversioned sys-devel/distcc in @world so --depclean does not remove it."""
+    selected = run(['python3', '-c',
+                    "from pathlib import Path; "
+                    "p = Path('/var/lib/portage/world'); "
+                    "print('yes' if p.exists() and any(l.strip() == 'sys-devel/distcc' "
+                    "for l in p.read_text().splitlines()) else 'no')"],
+                   target)
+    if selected == 'yes':
+        return
+    name = target['name']
+    print(f'{name}: recording sys-devel/distcc in @world', flush=True)
+    with (work / (name + '-world.log')).open('w') as log:
+        bounded(['emerge', '--noreplace', '--nodeps', '--quiet', 'sys-devel/distcc'],
+                target, 'world', log)
+
+
 
 def resolve_compilers(target):
     # Resolve before sudo changes PATH; preserve names such as clang++ whose
@@ -562,6 +579,7 @@ def main():
             rust_inventory = distribute_rust_compilers(targets, work)
             def deploy_target(target):
                 install(target, version, work)
+                ensure_world_selected(target, work)
                 configure(target, work)
                 validate(target, work)
             rollout(targets, lambda target: prepare(target, version, ebuild, work, settings['cross']),

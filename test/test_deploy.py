@@ -363,6 +363,21 @@ class RolloutTest(unittest.TestCase):
                 self.assertIn('--usepkgonly', args)
                 self.assertEqual((selected, stage), (target, 'install'))
 
+    def test_ensure_world_selected_records_unversioned_atom(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            target = {'name': 'worker'}
+            with mock.patch.object(deploy, 'run', return_value='yes'), \
+                 mock.patch.object(deploy, 'bounded') as bounded:
+                deploy.ensure_world_selected(target, work)
+                bounded.assert_not_called()
+            with mock.patch.object(deploy, 'run', return_value='no'), \
+                 mock.patch.object(deploy, 'bounded') as bounded:
+                deploy.ensure_world_selected(target, work)
+                args, selected, stage, _ = bounded.call_args.args
+                self.assertEqual(args, ['emerge', '--noreplace', '--nodeps', '--quiet', 'sys-devel/distcc'])
+                self.assertEqual((selected, stage), (target, 'world'))
+
     def test_ccache_preserves_features_and_does_not_choose_a_cache_directory(self):
         target = {'name': 'builder'}
         context = ['ROOT=/cross', 'PORTAGE_CONFIGROOT=/cross']
