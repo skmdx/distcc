@@ -16,6 +16,7 @@
 #include <thread>
 #include <poll.h>
 #include <set>
+#include <string_view>
 #include <sys/eventfd.h>
 extern "C" {
 #include <sys/pidfd.h>
@@ -91,6 +92,17 @@ static uint64_t number(json_object *obj, const char *key) {
     auto v = field(obj, key);
     require(json_object_is_type(v, json_type_int) && json_object_get_int64(v) >= 0, key);
     return json_object_get_uint64(v);
+}
+
+static bool has_ir_profile(const Words &args) {
+    return std::any_of(args.begin(), args.end(), [](std::string_view arg) {
+        // link.c forwards LLD's CS profile options as driver arguments.
+        auto option = arg.substr(0, arg.find('='));
+        return option == "-fcs-profile-generate" || option == "-fprofile-generate" ||
+               option == "-fprofile-use" || option == "-fprofile-instr-use" ||
+               option == "-fprofile-instrument-use-path" ||
+               arg == "-fprofile-instrument=csllvm" || arg == "-fprofile-instrument=llvm";
+    });
 }
 
 static void append_profile_inputs(const Words &args, Words &inputs) {
@@ -780,11 +792,15 @@ struct Distribution {
     }
 
     void run(size_t slots, double parallelism) {
+        // Partition-local symbol names and optimization boundaries affect IR
+        // profiles. Keep every module whole in both generation and use links.
+        bool profiled = has_ir_profile(request.args);
         std::vector<Task> tasks;
         std::vector<size_t> planned;
         std::optional<size_t> template_row;
         auto plan = own(json_object_new_array());
         for (const auto &job : request.jobs) {
+            profiled = profiled || has_ir_profile(job.args);
             Task &t = tasks.emplace_back();
             static_cast<Backend &>(t) = job;
             register_inputs(t);
@@ -825,7 +841,7 @@ struct Distribution {
                     t.instructions = number(json_object_array_get_idx(weights.get(), i), "instructions");
                     total_instructions += t.instructions;
                 }
-                for (size_t i = 0; total_instructions && i < planned.size(); ++i) {
+                for (size_t i = 0; !profiled && total_instructions && i < planned.size(); ++i) {
                     auto &t = tasks[planned[i]];
                     if (t.outputs.size() != 1) continue;
                     auto row = json_object_array_get_idx(weights.get(), i);

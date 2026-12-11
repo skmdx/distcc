@@ -162,6 +162,19 @@ inline uint8_t parse_vis_push_mode(llvm::StringRef rest) {
     return 3;
 }
 
+// A pragma gives extern declarations explicit visibility even when its value
+// matches the language default. Keep that distinction in observations and metadata.
+constexpr uint8_t kPragmaVisibility = 4;
+
+inline const char *visibility_name(uint8_t mode) {
+    switch (mode & ~kPragmaVisibility) {
+    case 0: return "default";
+    case 1: return "hidden";
+    case 2: return "protected";
+    default: return nullptr;
+    }
+}
+
 // Parse `#pragma GCC visibility push(mode)|pop` from a Clang PragmaDirective location.
 inline int parse_gcc_visibility_pragma(const clang::SourceManager &sm,
                                        clang::SourceLocation loc, uint8_t &mode_out) {
@@ -177,7 +190,10 @@ inline int parse_gcc_visibility_pragma(const clang::SourceManager &sm,
     line = line.ltrim(" \t");
     if (!line.consume_front("visibility")) return 0;
     line = line.ltrim(" \t");
-    if (line.starts_with("push")) { mode_out = parse_vis_push_mode(line.drop_front(4)); return 1; }
+    if (line.starts_with("push")) {
+        mode_out = kPragmaVisibility | parse_vis_push_mode(line.drop_front(4));
+        return 1;
+    }
     if (line.starts_with("pop")) return -1;
     return 0;
 }
@@ -1885,23 +1901,7 @@ class Session {
     }
 
     uint8_t effective_base_vis() const {
-        return clang_vis_to_u8(hoisted_vis ? *hoisted_vis
-                               : compiler.getInvocation().getLangOpts().getValueVisibilityMode());
-    }
-
-    void apply_visibility_to(clang::CompilerInvocation &inv) const {
-        if (!hoisted_vis) return;
-        auto &pp = inv.getPreprocessorOpts();
-        std::vector<std::string> kept;
-        kept.reserve(pp.Includes.size());
-        size_t hi = 0;
-        for (size_t i = 0; i < pp.Includes.size(); ++i) {
-            if (hi < hoisted_include_indices.size() && hoisted_include_indices[hi] == i) { ++hi; continue; }
-            kept.push_back(std::move(pp.Includes[i]));
-        }
-        pp.Includes = std::move(kept);
-        inv.getLangOpts().setValueVisibilityMode(*hoisted_vis);
-        inv.getLangOpts().setTypeVisibilityMode(*hoisted_vis);
+        return clang_vis_to_u8(compiler.getInvocation().getLangOpts().getValueVisibilityMode());
     }
 
     bool compute_keys() {
@@ -1914,7 +1914,6 @@ class Session {
             consumer_dirs.push_back({normalize_path(cwd, e.Path), (uint8_t)e.Group});
         }
         std::vector<FileVer> forced_vers;
-        bool can_hoist = true;
         for (size_t idx = 0; idx < pp.Includes.size(); ++idx) {
             std::string path;
             FileId id;
@@ -1938,13 +1937,13 @@ class Session {
             clang::Visibility vis = clang::DefaultVisibility;
             VisKind vk = classify_visibility_source((*buf)->getBuffer(), vis);
             if (vk == VisKind::Unbalanced) return false;
-            if (vk == VisKind::PurePush && can_hoist) {
+            if (vk == VisKind::PurePush) {
                 hoisted_vis = vis;
                 hoisted_include_indices.push_back(idx);
             } else {
-                // Directive-only forced includes (e.g. macro config headers) emit no declarations,
-                // so a following pure visibility push can still be hoisted to -fvisibility=...
-                if (has_tokens_at_entry_visibility((*buf)->getBuffer())) can_hoist = false;
+                // A subsequent forced include may declare symbols under the push,
+                // including indirectly through its own includes.
+                if (hoisted_vis) return false;
                 forced_vers.push_back({std::move(path), id, sz, mt, 0, 0, 0});
             }
         }
@@ -1956,7 +1955,7 @@ class Session {
                 sha.update({reinterpret_cast<const uint8_t *>(&len), 4});
                 sha.update(s);
             };
-            feed("dcc-pch-v5");
+            feed("dcc-pch-v6");
             feed(exe_signature());
             feed(include_user_dirs ? "dir" : "base");
             std::string input_raw = inv.getFrontendOpts().Inputs[0].getFile().str();
@@ -2108,7 +2107,6 @@ class Session {
         cg.ProfileInstrumentUsePath.clear(); cg.SampleProfileFile.clear();
         cg.MemoryProfileUsePath.clear(); cg.ProfileRemappingFile.clear();
 
-        apply_visibility_to(*v_inv);
         if (remote) {
             if (!m.parent_pch.empty()) remote->allow_local_file(m.parent_pch);
             remote->allow_local_file(pch_path);
@@ -2167,9 +2165,9 @@ class Session {
         for (size_t i = 0; i < ref.headers.size(); ++i) {
             const auto &h = ref.headers[i];
             if (!shared.count(h.id)) continue;
-            int64_t top_i = h.vis_mode <= 2 ? (int64_t)i : -1;
+            int64_t top_i = visibility_name(h.vis_mode) ? (int64_t)i : -1;
             for (int32_t p = h.parent_idx; p >= 0; p = ref.headers[(size_t)p].parent_idx)
-                if (shared.count(ref.headers[(size_t)p].id) && ref.headers[(size_t)p].vis_mode <= 2)
+                if (shared.count(ref.headers[(size_t)p].id) && visibility_name(ref.headers[(size_t)p].vis_mode))
                     top_i = (int64_t)p;
             if (top_i < 0) continue;
             size_t top = (size_t)top_i;
@@ -2236,14 +2234,11 @@ class Session {
             return true;
 
         uint8_t base_vis = effective_base_vis();
-        auto vis_name = [](uint8_t v) -> const char * {
-            return v == 0 ? "default" : v == 1 ? "hidden" : "protected";
-        };
         std::string synth;
         synth.reserve(roots.size() * 96);
         for (const auto &r : roots) {
             bool wrap = r.vis_mode != base_vis;
-            if (wrap) { synth += "#pragma GCC visibility push("; synth += vis_name(r.vis_mode); synth += ")\n"; }
+            if (wrap) { synth += "#pragma GCC visibility push("; synth += visibility_name(r.vis_mode); synth += ")\n"; }
             synth += "#include \""; synth += r.path; synth += "\"\n";
             if (wrap) synth += "#pragma GCC visibility pop\n";
         }
@@ -2280,7 +2275,10 @@ class Session {
 
         if (!pch_inv->getLangOpts().CommentOpts.ParseAllComments)
             pch_inv->getPreprocessorOpts().WriteCommentListToPCH = false;
-        apply_visibility_to(*pch_inv);
+        // Generate a balanced PCH. The consumer replays the original forced
+        // pushes, so uncached headers and main-file declarations see them too.
+        if (!hoisted_include_indices.empty())
+            pch_inv->getPreprocessorOpts().Includes.resize(hoisted_include_indices.front());
         if (!parent_pch.empty()) {
             if (remote) remote->allow_local_file(parent_pch);
             pch_inv->getPreprocessorOpts().ImplicitPCHInclude = parent_pch;
@@ -2443,7 +2441,6 @@ class Session {
     }
 
     void attach_pch(const std::string &pch_path, const std::string &parent_pch) {
-        apply_visibility_to(compiler.getInvocation());
         if (remote) {
             if (!parent_pch.empty()) remote->allow_local_file(parent_pch);
             remote->allow_local_file(pch_path);

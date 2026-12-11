@@ -1489,9 +1489,15 @@ for _ in range(3):
         objs = []
         for i in range(8):
             p = self.work / f'cspgo_{i}.c'
-            p.write_text(f'int hot{i}(int x) {{ return x > 0 ? x * {i+2} + 1 : x - 1; }}\n')
+            # One dominant, splittable module in all three links.
+            helpers = [f'__attribute__((noinline)) int part{j}(int x) '
+                       f'{{ volatile int y = x; return y > {j} ? y - {j} : y + {j}; }}\n'
+                       for j in range(64)] if i == 0 else []
+            calls = ''.join(f'part{j}(x); ' for j in range(len(helpers)))
+            p.write_text(''.join(helpers) + f'int hot{i}(int x) {{ {calls}'
+                         f'return x > 0 ? x * {i+2} + 1 : x - 1; }}\n')
             o = p.with_suffix('.o')
-            r = self.run_command(['clang', '-O2', '-flto=thin', '-c', p, '-o', o])
+            r = self.run_command(['clang', '-O2', '-fPIC', '-flto=thin', '-c', p, '-o', o])
             self.assertEqual(r.returncode, 0, r.stderr)
             objs.append(o)
         src = self.work / 'cspgo_main.c'
@@ -1512,6 +1518,7 @@ for _ in range(3):
         ])
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn('distcc-thinlto: compiled on', r.stderr)
+        self.assertRegex(r.stderr, r'partitioned .*cspgo_0.o into (?:[2-9]|\d{2,})')
         self.assertEqual(self.run_command([out_mllvm]).returncode, 0)
         # 2. CS-PGO generate + use round-trip via distributed ThinLTO (when profile runtime is installed).
         profraw = self.work / 'cs.profraw'
@@ -1521,28 +1528,32 @@ for _ in range(3):
             'clang', '-O2', '-flto=thin', '-fuse-ld=lld', '-fprofile-generate',
             '-Wl,--lto-cs-profile-generate', *objs, '-o', self.work / 'probe_csgen',
         ])
-        if probe.returncode == 0 and shutil.which('llvm-profdata'):
-            r = self.run_command([
-                self.build / 'distcc', 'clang', '-O2', '-flto=thin', '-fuse-ld=lld',
-                '-fprofile-generate', '-Wl,--lto-cs-profile-generate',
-                f'-Wl,--lto-cs-profile-file={self.work / "unused-ir.profdata"}',
-                *objs, '-o', out_gen,
-            ])
+        if not shutil.which('llvm-profdata') or (probe.returncode and 'libclang_rt.profile' in probe.stderr):
+            self.skipTest('LLVM profile runtime and llvm-profdata required')
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+
+        def check_profiled_link(flags, output):
+            r = self.run_command([self.build / 'distcc', 'clang', '-O2', '-flto=thin',
+                                  '-fuse-ld=lld', *flags, *objs, '-o', output])
             self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertIn('distcc-thinlto: compiled on', r.stderr)
-            run_env = dict(os.environ, LLVM_PROFILE_FILE=str(profraw))
-            self.assertEqual(subprocess.run([out_gen], env=run_env, check=False).returncode, 0)
-            self.assertTrue(profraw.exists() and profraw.stat().st_size > 0)
-            self.assertEqual(self.run_command(['llvm-profdata', 'merge', '-o', profdata, profraw]).returncode, 0)
-            out_use = self.work / 'out_csuse'
-            r = self.run_command([
-                self.build / 'distcc', 'clang', '-O2', '-flto=thin', '-fuse-ld=lld',
-                f'-Wl,--lto-cs-profile-file={profdata}',
-                *objs, '-o', out_use,
-            ])
-            self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertIn('distcc-thinlto: compiled on', r.stderr)
-            self.assertEqual(self.run_command([out_use]).returncode, 0)
+            self.assertEqual(r.stderr.count('distcc-thinlto: compiled on'), len(objs), r.stderr)
+            self.assertNotIn('distcc-thinlto: partitioned ', r.stderr)
+            self.assertNotRegex(r.stderr.lower(), r'hash mismatch|mismatched .*profile|profile .*out of date')
+            self.assertNotIn('.distcc.local', self.run_command(['llvm-nm', output], check=True).stdout)
+
+        check_profiled_link(['-fprofile-generate', '-Wl,--lto-cs-profile-generate',
+                             f'-Wl,--lto-cs-profile-file={self.work / "unused-ir.profdata"}'], out_gen)
+        subprocess.run([out_gen], env=dict(os.environ, LLVM_PROFILE_FILE=str(profraw)), check=True)
+        self.run_command(['llvm-profdata', 'merge', '-o', profdata, profraw], check=True)
+        counts = self.run_command(['llvm-profdata', 'show', '--showcs', '--all-functions', profdata], check=True)
+        self.assertIn('part0', counts.stdout)
+
+        hosts = ' '.join(self.host(i, f',tcp,stats={port}', slots=2) for i, port in enumerate(self.stats_ports))
+        self.start_broker(hosts, name='profile-use')
+        self.env.update(DISTCC_VERBOSE='1', PATH=str(self.build) + os.pathsep + os.environ['PATH'])
+        out_use = self.work / 'out_csuse'
+        check_profiled_link([f'-Wl,--lto-cs-profile-file={profdata}'], out_use)
+        self.assertEqual(self.run_command([out_use]).returncode, 0)
 
 
 if __name__ == '__main__':

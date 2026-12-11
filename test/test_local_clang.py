@@ -1122,6 +1122,65 @@ int main() {
                     reused = self.command(args)
                     self.assertEqual((native.returncode,native.stdout),(reused.returncode,reused.stdout))
 
+    def test_auto_pch_forced_visibility_on_extern_declarations(self):
+        capacity = self.peer(stats_response(cpus=4, jobs=4, cores=4))
+        host = self.host(0, f',tcp,stats={capacity.port}')
+        self.start_local(host)
+        compiler = shutil.which('clang++')
+        if not compiler:
+            self.skipTest('clang++ unavailable')
+        self.compiler = compiler
+        self.env.update(DISTCC_HOSTS=host, DISTCC_PCH_DIR=str(self.work/'pch'),
+                        DISTCC_PCH_VERBOSE='1', DISTCC_PCH_MIN_MS='0')
+        (self.work/'config.h').write_text('#define FIELD_TYPE int\n')
+        for name in ('hidden.h', 'also-hidden.h'):
+            (self.work/name).write_text('#pragma GCC visibility push(hidden)\n')
+        (self.work/'wrapper.h').write_text(
+            '#pragma once\n#pragma GCC system_header\n#pragma GCC visibility push(default)\n'
+            'extern "C" { extern const S wrapped_sym; }\n#pragma GCC visibility pop\n')
+        (self.work/'base.h').write_text(
+            '#pragma once\nstruct S { FIELD_TYPE value; };\n'
+            'extern "C" { extern const S base_sym; }\n#include "wrapper.h"\n')
+        (self.work/'dir.h').write_text(
+            '#pragma once\nextern "C" { extern const S dir_sym; }\n')
+
+        def symbols(obj):
+            table = subprocess.check_output(['readelf', '-Ws', obj], text=True)
+            return {row[-1]: row[4:7] for line in table.splitlines()
+                    if (row := line.split()) and row[-1].endswith('_sym')}
+
+        for default in ('default', 'hidden'):
+            with self.subTest(language_visibility=default):
+                flags = ['-fPIC', '-fvisibility=' + default, '-I', str(self.work),
+                         '-include', str(self.work/'config.h'), '-include']
+                for i in range(6):
+                    # Distinct include paths seed only the base. Then train one
+                    # directory on an additional header while consuming that base.
+                    directory = self.work/(f'seed{i}' if i < 3 else 'module')
+                    directory.mkdir(exist_ok=True)
+                    src = directory/f'tu{i}.cpp'
+                    body = '#include "base.h"\n'
+                    if i >= 3:
+                        body += ('#include "dir.h"\nextern "C" { extern const S main_sym; }\n'
+                                 'const S *refs[] = {&base_sym, &wrapped_sym, &dir_sym, &main_sym};\n')
+                    src.write_text(body)
+                    hidden = 'hidden.h' if i < 3 else 'also-hidden.h'
+                    args = [*flags, str(self.work/hidden), '-I', str(directory), '-c', str(src)]
+                    obj = src.with_suffix('.o')
+                    res = self.command([*args, '-o', str(obj)])
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    if i not in (3, 5):
+                        continue
+                    hit = rb'hit base=b_' if i == 3 else rb'hit dir=d_\S+ \(chained\)'
+                    self.assertRegex(res.stderr, hit)
+                    native = src.with_suffix('.native.o')
+                    self.command([*args, '-o', str(native)], reused=False, check=True)
+                    expected = {name: ['GLOBAL', 'HIDDEN', 'UND']
+                                for name in ('base_sym', 'dir_sym', 'main_sym')}
+                    expected['wrapped_sym'] = ['GLOBAL', 'DEFAULT', 'UND']
+                    self.assertEqual(symbols(native), expected)
+                    self.assertEqual(symbols(obj), expected)
+
     def test_auto_pch_soundness_and_visibility(self):
         capacity = self.peer(stats_response(cpus=4, jobs=4, cores=4))
         host = self.host(0, f',tcp,stats={capacity.port}')
