@@ -733,6 +733,7 @@ int finish_links(Result &result, const Invocation &inv, const fs::path &work, co
                                "--setenv", "DISTCC_DIR", "/tmp/.distcc-rust-link",
                                "--setenv", "DISTCC_HOSTS", "localhost",
                                "--setenv", "DISTCC_CLANG_LOCAL", "0",
+                               "--setenv", "TMPDIR", "/tmp",
                                "--unsetenv", "TMP", "--unsetenv", "TEMP", "--unsetenv", "TEMPDIR",
                                "--setenv", "PATH", link_path(tools, inv.linker)});
         // Preserve declared inputs and toolchains residing on the shadowed temporary mount.
@@ -798,8 +799,6 @@ int finish_links(Result &result, const Invocation &inv, const fs::path &work, co
             for (const auto &path : inv.inputs)
                 put(list.fd, path.string() + '\0');
             launcher = {helper, "--rust-link", work, linked, temporary->dir, binary, std::to_string(box.filter.fd)};
-        } else {
-            cmd.insert(cmd.end(), {"--setenv", "TMPDIR", "/tmp"});
         }
         box.command({driver});
         string response;
