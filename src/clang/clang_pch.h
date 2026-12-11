@@ -17,7 +17,9 @@
 #include <clang/Lex/PPCallbacks.h>
 #include <clang/Lex/Preprocessor.h>
 #include <clang/Lex/PreprocessorOptions.h>
+#include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/ScopeExit.h>
+#include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/StringExtras.h>
 #include <llvm/Config/llvm-config.h>
 #include <llvm/Support/FileSystem.h>
@@ -868,6 +870,9 @@ class PchBuildCallbacks final : public clang::PPCallbacks {
     clang::Preprocessor &pp;
     std::string cwd;
     const std::unordered_set<FileId, FileIdHash> &parent_files;
+    llvm::ArrayRef<std::string> forced_after_push;
+    bool in_forced_after_push = false;
+    llvm::DenseSet<clang::FileID> forced_after_push_files;
     std::unordered_map<FileId, uint16_t, FileIdHash> file_index;
     std::vector<clang::FileEntryRef> file_refs;
     std::set<std::tuple<std::string, std::string, uint8_t>> seen_lookups;
@@ -944,16 +949,27 @@ public:
         auto it = file_index.find(id);
         return it != file_index.end() ? (int)it->second : -1;
     }
+    void check_forced_decl(clang::SourceLocation loc) {
+        const auto &sm = pp.getSourceManager();
+        if (forced_after_push_files.contains(sm.getFileID(sm.getExpansionLoc(loc))))
+            mark_dirty("forced_decl_after_push");
+    }
     PchBuildCallbacks(clang::Preprocessor &pp, std::string cwd,
-                      const std::unordered_set<FileId, FileIdHash> &parent_files)
-        : pp(pp), cwd(std::move(cwd)), parent_files(parent_files) {}
+                      const std::unordered_set<FileId, FileIdHash> &parent_files,
+                      llvm::ArrayRef<std::string> forced_after_push)
+        : pp(pp), cwd(std::move(cwd)), parent_files(parent_files), forced_after_push(forced_after_push) {}
 
     void FileChanged(clang::SourceLocation loc, FileChangeReason reason,
                      clang::SrcMgr::CharacteristicKind, clang::FileID) override {
         const auto &sm = pp.getSourceManager();
         if (reason == EnterFile) {
             auto fid = sm.getFileID(loc);
-            if (!in_synth_body || is_synth(fid)) return;
+            if (!in_synth_body) {
+                if (in_forced_after_push && !is_synth(fid))
+                    forced_after_push_files.insert(fid);
+                return;
+            }
+            if (is_synth(fid)) return;
             uint8_t pushed = 0;
             if (auto fe = sm.getFileEntryRefForID(fid)) {
                 int idx = ensure_file(*fe);
@@ -977,6 +993,10 @@ public:
         if (module_imported) { clean = false; return; }
         const auto &sm = pp.getSourceManager();
         auto inc_fid = sm.getFileID(sm.getSpellingLoc(hash_loc));
+        // Clang emits forced includes in its predefines buffer. Nested includes
+        // inherit this state until the next command-line include or synth root.
+        if (!in_synth_body && inc_fid == pp.getPredefinesFileID())
+            in_forced_after_push = llvm::is_contained(forced_after_push, file_name);
         if (is_synth(inc_fid)) {
             if (!in_synth_body) {
                 in_synth_body = true;
@@ -1173,13 +1193,15 @@ public:
 class ObservedGeneratePCHAction final : public clang::GeneratePCHAction {
     std::string cwd;
     const std::unordered_set<FileId, FileIdHash> &parent_files;
+    llvm::ArrayRef<std::string> forced_after_push;
 public:
     PchBuildCallbacks *callbacks = nullptr;
-    ObservedGeneratePCHAction(std::string cwd, const std::unordered_set<FileId, FileIdHash> &parent_files)
-        : cwd(std::move(cwd)), parent_files(parent_files) {}
+    ObservedGeneratePCHAction(std::string cwd, const std::unordered_set<FileId, FileIdHash> &parent_files,
+                              llvm::ArrayRef<std::string> forced_after_push)
+        : cwd(std::move(cwd)), parent_files(parent_files), forced_after_push(forced_after_push) {}
     bool BeginSourceFileAction(clang::CompilerInstance &ci) override {
         if (!clang::GeneratePCHAction::BeginSourceFileAction(ci)) return false;
-        auto cb = std::make_unique<PchBuildCallbacks>(ci.getPreprocessor(), cwd, parent_files);
+        auto cb = std::make_unique<PchBuildCallbacks>(ci.getPreprocessor(), cwd, parent_files, forced_after_push);
         callbacks = cb.get();
         ci.getPreprocessor().addPPCallbacks(std::move(cb));
         return true;
@@ -1206,16 +1228,17 @@ public:
                 stack.pop_back();
                 for (const clang::Decl *d : dc->decls()) {
                     if (d->isFromASTFile() || d->isImplicit()) continue;
-                    if (llvm::isa<clang::NamespaceDecl, clang::LinkageSpecDecl, clang::ExternCContextDecl>(d)) {
-                        stack.push_back(llvm::cast<clang::DeclContext>(d));
-                        continue;
-                    }
                     if (llvm::isa<clang::EmptyDecl, clang::StaticAssertDecl, clang::TypedefNameDecl,
                                   clang::UsingDecl, clang::UsingShadowDecl, clang::UsingDirectiveDecl,
                                   clang::NamespaceAliasDecl, clang::PragmaCommentDecl,
                                   clang::PragmaDetectMismatchDecl>(d))
                         continue;
                     clang::SourceLocation loc = d->getLocation();
+                    callbacks->check_forced_decl(loc);
+                    if (llvm::isa<clang::NamespaceDecl, clang::LinkageSpecDecl, clang::ExternCContextDecl>(d)) {
+                        stack.push_back(llvm::cast<clang::DeclContext>(d));
+                        continue;
+                    }
                     mark_loc(sm.getExpansionLoc(loc));
                     mark_loc(sm.getSpellingLoc(loc));
                 }
@@ -1941,9 +1964,6 @@ class Session {
                 hoisted_vis = vis;
                 hoisted_include_indices.push_back(idx);
             } else {
-                // A subsequent forced include may declare symbols under the push,
-                // including indirectly through its own includes.
-                if (hoisted_vis) return false;
                 forced_vers.push_back({std::move(path), id, sz, mt, 0, 0, 0});
             }
         }
@@ -1982,7 +2002,7 @@ class Session {
                     a.starts_with("-record-command-line=")) continue;
                 if (a == "-include" && i + 1 < cc1_args.size()) {
                     llvm::StringRef inc(cc1_args[++i]);
-                    if (hoisted_set.count(inc.str())) continue;
+                    if (hoisted_set.count(inc.str())) { feed("visibility-push"); continue; }
                     feed("-include"); feed(normalize_path(cwd, inc)); continue;
                 }
                 if ((a == "-I" || a == "-iquote") && i + 1 < cc1_args.size()) {
@@ -2277,8 +2297,13 @@ class Session {
             pch_inv->getPreprocessorOpts().WriteCommentListToPCH = false;
         // Generate a balanced PCH. The consumer replays the original forced
         // pushes, so uncached headers and main-file declarations see them too.
-        if (!hoisted_include_indices.empty())
-            pch_inv->getPreprocessorOpts().Includes.resize(hoisted_include_indices.front());
+        llvm::ArrayRef<std::string> forced_after_push;
+        if (!hoisted_include_indices.empty()) {
+            auto &includes = pch_inv->getPreprocessorOpts().Includes;
+            for (size_t i : llvm::reverse(hoisted_include_indices))
+                includes.erase(includes.begin() + i);
+            forced_after_push = llvm::ArrayRef(includes).drop_front(hoisted_include_indices.front());
+        }
         if (!parent_pch.empty()) {
             if (remote) remote->allow_local_file(parent_pch);
             pch_inv->getPreprocessorOpts().ImplicitPCHInclude = parent_pch;
@@ -2292,7 +2317,7 @@ class Session {
         pch_ci.setFileManager(new clang::FileManager(pch_inv->getFileSystemOpts(), vfs));
         pch_ci.createSourceManager();
 
-        ObservedGeneratePCHAction action(cwd, parent_ids);
+        ObservedGeneratePCHAction action(cwd, parent_ids, forced_after_push);
         bool exec_ok = pch_ci.ExecuteAction(action);
         bool has_err = pch_ci.getDiagnostics().hasErrorOccurred();
         bool cb_clean = action.callbacks && action.callbacks->clean;

@@ -1132,7 +1132,8 @@ int main() {
         self.compiler = compiler
         self.env.update(DISTCC_HOSTS=host, DISTCC_PCH_DIR=str(self.work/'pch'),
                         DISTCC_PCH_VERBOSE='1', DISTCC_PCH_MIN_MS='0')
-        (self.work/'config.h').write_text('#define FIELD_TYPE int\n')
+        config = self.work/'config.h'
+        config.write_text('#if 0\n#include "never.h"\n#endif\n#define FIELD_TYPE int\n')
         for name in ('hidden.h', 'also-hidden.h'):
             (self.work/name).write_text('#pragma GCC visibility push(hidden)\n')
         (self.work/'wrapper.h').write_text(
@@ -1149,10 +1150,9 @@ int main() {
             return {row[-1]: row[4:7] for line in table.splitlines()
                     if (row := line.split()) and row[-1].endswith('_sym')}
 
-        for default in ('default', 'hidden'):
-            with self.subTest(language_visibility=default):
-                flags = ['-fPIC', '-fvisibility=' + default, '-I', str(self.work),
-                         '-include', str(self.work/'config.h'), '-include']
+        for default, push_first in [('default', False), ('default', True), ('hidden', True)]:
+            with self.subTest(language_visibility=default, push_first=push_first):
+                flags = ['-fPIC', '-fvisibility=' + default, '-I', str(self.work)]
                 for i in range(6):
                     # Distinct include paths seed only the base. Then train one
                     # directory on an additional header while consuming that base.
@@ -1164,8 +1164,9 @@ int main() {
                         body += ('#include "dir.h"\nextern "C" { extern const S main_sym; }\n'
                                  'const S *refs[] = {&base_sym, &wrapped_sym, &dir_sym, &main_sym};\n')
                     src.write_text(body)
-                    hidden = 'hidden.h' if i < 3 else 'also-hidden.h'
-                    args = [*flags, str(self.work/hidden), '-I', str(directory), '-c', str(src)]
+                    hidden = self.work/('hidden.h' if i < 3 else 'also-hidden.h')
+                    first, second = (hidden, config) if push_first else (config, hidden)
+                    args = [*flags, '-include', first, '-include', second, '-I', directory, '-c', src]
                     obj = src.with_suffix('.o')
                     res = self.command([*args, '-o', str(obj)])
                     self.assertEqual(res.returncode, 0, res.stderr)
@@ -1180,6 +1181,32 @@ int main() {
                     expected['wrapped_sym'] = ['GLOBAL', 'DEFAULT', 'UND']
                     self.assertEqual(symbols(native), expected)
                     self.assertEqual(symbols(obj), expected)
+
+        # Warm a PCH with the declaration before the push, then move the
+        # push ahead of it. A transitive forced declaration has the same risk.
+        decl = self.work/'decl.h'
+        decl.write_text('#pragma once\nextern "C" int forced_sym;\n')
+        nested = self.work/'nested.h'
+        nested.write_text('#include "decl.h"\n')
+        hidden = self.work/'hidden.h'
+        (self.work/'shared.h').write_text('#pragma once\nstruct Shared {};\n')
+        for header in (decl, nested):
+            for push_first in (False, True):
+                first, second = (hidden, header) if push_first else (header, hidden)
+                for i in range(3):
+                    src = self.work/f'forced{i}.cpp'
+                    src.write_text('#include "shared.h"\nint *ref() { return &forced_sym; }\n')
+                    args = ['-include', first, '-include', second, '-c', src, '-o', src.with_suffix('.o')]
+                    res = self.command(args)
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    visibility = 'HIDDEN' if push_first else 'DEFAULT'
+                    self.assertEqual(symbols(src.with_suffix('.o'))['forced_sym'], ['GLOBAL', visibility, 'UND'])
+                    if push_first:
+                        self.assertNotIn(b'distcc pch: hit', res.stderr)
+                        if i == 2:
+                            self.assertIn(b'forced_decl_after_push', res.stderr)
+                    elif i == 2:
+                        self.assertIn(b'distcc pch: hit dir=', res.stderr)
 
     def test_auto_pch_soundness_and_visibility(self):
         capacity = self.peer(stats_response(cpus=4, jobs=4, cores=4))
