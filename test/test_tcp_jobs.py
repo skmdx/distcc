@@ -1715,6 +1715,157 @@ class GccFrontendTest(BrokerTestCase):
             if not local.returncode:
                 self.assertIn('pooled TCP job completed', remote.stderr)
 
+    def test_pch_generation_and_preprocessing_stay_local(self):
+        self.start_frontend()
+        (self.work/'cmake_pch.hxx.cxx').write_text('#define VALUE 41\n')
+        for args, output in (
+            (['gcc', '-x', 'c-header', '-c', 'hello.c'], 'c.gch'),
+            (['g++', '-x', 'c++-header', '-c', 'cmake_pch.hxx.cxx'], 'cmake_pch.hxx.gch'),
+            (['gcc', '-c', 'hello.c'], 'out.h.gch'),
+            (['gcc', '-c', 'hello.c'], 'out.pch'),
+            (['g++', '-E', '-fpch-preprocess', '-include', 'cmake_pch.hxx', 'cmake_pch.hxx.cxx'], 'pch.ii'),
+        ):
+            with self.subTest(args=args, output=output):
+                result = subprocess.run([self.build/'distcc', *args, '-o', output], cwd=self.work,
+                                        env=self.env, capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn('pooled TCP job completed', result.stderr)
+                self.assertGreater((self.work/output).stat().st_size, 0)
+        self.assertIn('#pragma GCC pch_preprocess', (self.work/'pch.ii').read_text())
+
+    def start_foreign_gcc(self, driver, frontend, pch):
+        # GCC writes the frontend binary's executable_checksum at offset eight.
+        # Patch that unique sequence in a private copy and use it only on the worker.
+        with pch.open('rb') as stream:
+            header = stream.read(24)
+        self.assertEqual(header[:4], b'gpch')
+        checksum = header[8:]
+        directory = self.root / (self.work.name + '-toolchain')
+        directory.mkdir(mode=0o755)
+        compiler = shutil.which(driver)
+        binary = subprocess.check_output([compiler, '-print-prog-name=' + frontend], text=True).strip()
+        copy = directory/frontend
+        shutil.copy(binary, copy)
+        copy.chmod(0o755)
+        with copy.open('r+b') as stream, mmap.mmap(stream.fileno(), 0) as elf:
+            offset = elf.find(checksum)
+            self.assertGreaterEqual(offset, 0)
+            self.assertEqual(elf.find(checksum, offset + 1), -1)
+            elf[offset] ^= 1
+        wrapper = directory/driver
+        wrapper.write_text('#!/bin/sh\nexec ' + shlex.join([compiler, '-B' + str(directory)]) + ' "$@"\n')
+        wrapper.chmod(0o755)
+        target = subprocess.check_output([compiler, '-dumpmachine'], text=True).strip()
+        (directory/(target + '-' + driver)).symlink_to(wrapper.name)
+        self.start_frontend(DISTCCD_PATH=str(directory) + os.pathsep + os.defpath, DISTCCD_FILE_CACHE='')
+        return wrapper
+
+    def compile_without_pch_transfer(self, command, pch):
+        result = self.compile_frontend(command)
+        # The worker cache is disabled. A FUSE open transfers the whole regular
+        # file, so even a single PCH open would exceed this total reply size.
+        transferred = int(required_match(r'frontend filesystem: \d+ requests, (\d+) bytes', result.stderr)[1])
+        self.assertLess(transferred, pch.stat().st_size, result.stderr)
+        return result
+
+    def test_foreign_gcc_skips_in_tree_precompiled_header(self):
+        headers = self.work/'headers'
+        headers.mkdir()
+        (headers/'value.h').write_text('#define VALUE 73\n')
+        self.source.write_text('int value(void) { return VALUE; }\n')
+        pch = headers/'value.h.gch'
+        subprocess.run([self.cc, '-x', 'c-header', 'headers/value.h', '-o', pch],
+                       cwd=self.work, check=True)
+        foreign = self.start_foreign_gcc('gcc', 'cc1', pch)
+        flags = ['-include', 'headers/value.h', '-Werror', '-Winvalid-pch', '-c', 'hello.c', '-o', 'out.o']
+        rejected = subprocess.run([foreign, *flags], cwd=self.work, env=dict(os.environ, LC_ALL='C'),
+                                  capture_output=True, text=True)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn('created by a different GCC executable', rejected.stderr)
+        subprocess.run([self.cc, *flags], cwd=self.work, check=True)
+        obj = self.work/'out.o'
+        expected = obj.read_bytes()
+        for directory in (False, True):
+            with self.subTest(directory=directory):
+                variant = pch
+                if directory:
+                    pch.rename(headers/'valid')
+                    pch.mkdir()
+                    variant = (headers/'valid').rename(pch/'valid')
+                    variant.chmod(0)
+                obj.unlink()
+                self.compile_without_pch_transfer(['gcc', *flags], variant)
+                self.assertEqual(obj.read_bytes(), expected)
+
+    def test_foreign_gcc_out_of_tree_precompiled_header(self):
+        source = Path('src=dir/emu/emu.h')
+        request = Path('build=dir/obj/emu.h')
+        (self.work/source.parent).mkdir(parents=True)
+        (self.work/request.parent).mkdir(parents=True)
+        (self.work/source.with_name('sibling.h')).write_text('#define VALUE 73\n')
+        (self.work/source).write_text('#include "sibling.h"\ninline const char *name() { return __FILE__; }\n')
+        (self.work/'unit.cc').write_text('const char *header() { return name(); }\nint value = VALUE;\n')
+        pch = self.work/(str(request) + '.gch')
+        subprocess.run(['g++', '-x', 'c++-header', source, '-o', pch], cwd=self.work, check=True)
+        self.assertFalse((self.work/request).exists())
+        foreign = self.start_foreign_gcc('g++', 'cc1plus', pch)
+        flags = ['-Werror', '-Winvalid-pch', '-MMD', '-MP', '-MF', 'out.d', '-c', 'unit.cc', '-o', 'out.o']
+        obj = self.work/'out.o'
+        native = ['g++', *flags, '-include', request]
+        rejected = subprocess.run([foreign, *native[1:]], cwd=self.work, env=dict(os.environ, LC_ALL='C'),
+                                  capture_output=True, text=True)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn('created by a different GCC executable', rejected.stderr)
+        subprocess.run(native, cwd=self.work, check=True)
+        expected = obj.read_bytes()
+        self.assertIn(os.fsencode(source) + b'\0', expected)
+        for include in (request, self.work/request):
+            command = ['g++', *flags, '-include', str(include)]
+            for warm in (False, True):
+                with self.subTest(include=include, warm=warm):
+                    obj.unlink()
+                    (self.work/'out.d').unlink()
+                    result = self.compile_without_pch_transfer(command, pch)
+                    if warm:
+                        self.assertIn('GCC plan memo hit', result.stderr)
+                    self.assertEqual(obj.read_bytes(), expected)
+                    deps = (self.work/'out.d').read_text()
+                    self.assertIn(str(source), deps)
+                    self.assertIn(str(source.with_name('sibling.h')), deps)
+                    self.assertNotIn(str(request), deps)
+
+        # Plain preprocessing never loads a PCH, even a compatible one.
+        preprocess = ['g++', '-E', '-include', str(request), 'unit.cc']
+        local = subprocess.run(preprocess, cwd=self.work, capture_output=True)
+        remote = subprocess.run([self.build/'distcc', *preprocess], cwd=self.work,
+                                env=self.env, capture_output=True, timeout=30)
+        self.assertNotEqual(local.returncode, 0)
+        self.assertEqual(remote.returncode, local.returncode, remote.stderr)
+        self.assertIn(b'pooled TCP job completed', remote.stderr)
+        for result in (local, remote):
+            self.assertIn(os.fsencode(request), result.stderr)
+
+        (self.work/request).write_text('#define VALUE 17\ninline const char *name() { return "stub"; }\n')
+        result = self.compile_without_pch_transfer(command, pch)
+        self.assertNotIn('GCC plan memo hit', result.stderr)
+        self.assertIn(b'stub\0', obj.read_bytes())
+        self.assertNotIn(str(source), (self.work/'out.d').read_text())
+
+        # Look up a directory of variants on the -iquote chain. The recorded
+        # source is relative to the PCH producer's cwd (the candidate's parent).
+        (self.work/request).unlink()
+        pch.unlink()
+        pch.mkdir()
+        (pch/'unrelated').write_text('not a PCH')
+        original = (self.work/request.parent)/'original.h'
+        original.write_text('#define VALUE 21\ninline const char *name() { return "variant"; }\n')
+        subprocess.run(['g++', '-x', 'c++-header', original.name, '-o', pch/'valid'],
+                       cwd=original.parent, check=True)
+        self.compile_without_pch_transfer(['g++', *flags, '-iquote', str(request.parent),
+                                           '-include', request.name], pch/'valid')
+        self.assertIn(b'variant\0', obj.read_bytes())
+        self.assertIn(str(request.with_name(original.name)), (self.work/'out.d').read_text())
+
     def test_parallel_directory_hints_preserve_changed_inputs(self):
         self.start_frontend()
         headers = self.work/'headers'

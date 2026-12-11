@@ -1,11 +1,13 @@
 /* Collect inputs from the actual GCC frontend. SPDX-License-Identifier: GPL-3.0-or-later */
 // Let GCC include the standard library before poisoning libc identifiers.
+#define INCLUDE_MAP
 #define INCLUDE_STRING
 #define INCLUDE_VECTOR
 #include "gcc-plugin.h"
 #include "plugin-version.h"
 #include "cpplib.h"
-extern cpp_reader *parse_in;
+#include "c-family/c-common.h"
+#include "c-family/c-pragma.h"
 #include "langhooks.h"
 #include "opts.h"
 #include "toplev.h"
@@ -22,6 +24,7 @@ extern "C" void distcc_gcc_cxx_system(cpp_reader *, const char *);
 extern "C" void distcc_gcc_client_search(cpp_reader *);
 extern "C" bool distcc_gcc_plan(cpp_reader *,
     bool (*)(const char *, const struct stat *, int, void *), void *);
+std::string distcc_gcc_pch_source(cpp_reader *, const char *);
 
 namespace {
 FILE *output = nullptr;
@@ -31,6 +34,58 @@ bool client_search = false;
 void (*preprocess_options)(cpp_reader *) = nullptr;
 std::string input_root;
 std::vector<std::string> cxx_system_dirs;
+std::string client_checksum;
+std::map<std::string, std::string> pch_maps;
+missing_header_cb previous_missing_header;
+
+std::string hex_encode(const void *data, size_t length)
+{
+    static constexpr char digits[] = "0123456789abcdef";
+    auto bytes = static_cast<const unsigned char *>(data);
+    std::string result;
+    result.reserve(2 * length);
+    for (size_t i = 0; i < length; ++i) {
+        result += digits[bytes[i] >> 4];
+        result += digits[bytes[i] & 15];
+    }
+    return result;
+}
+
+bool hex_decode(const char *data, size_t length, std::string &result)
+{
+    if (!length || length % 2) return false;
+    for (size_t i = 0; i < length; i += 2) {
+        if (!ISXDIGIT(data[i]) || !ISXDIGIT(data[i+1])) return false;
+        result += static_cast<char>(hex_value(data[i]) * 16 + hex_value(data[i+1]));
+    }
+    return true;
+}
+
+bool add_pch_map(const char *payload)
+{
+    const char *colon = strchr(payload, ':');
+    std::string request, source;
+    if (!colon || !hex_decode(payload, colon - payload, request) ||
+        !hex_decode(colon + 1, strlen(colon + 1), source) ||
+        request.find('\0') != request.npos || source.find('\0') != source.npos)
+        return false;
+    pch_maps.emplace(request, source);
+    return true;
+}
+
+const char *missing_header(cpp_reader *reader, const char *header, cpp_dir **dir)
+{
+    auto found = pch_maps.find(header);
+    if (found == pch_maps.end() && !strncmp(header, input_root.c_str(), input_root.size())
+        && header[input_root.size()] == '/')
+        found = pch_maps.find(header + input_root.size());
+    if (found == pch_maps.end())
+        return previous_missing_header ? previous_missing_header(reader, header, dir) : nullptr;
+    const char *source = found->second.c_str();
+    // A null directory lets libcpp resolve quoted siblings from this file's path.
+    *dir = nullptr;
+    return IS_ABSOLUTE_PATH(source) ? concat(input_root.c_str(), source, nullptr) : xstrdup(source);
+}
 
 // Decode the driver's own option language for compound compile/link jobs.
 // The descriptor contains counted, NUL-terminated argv arrays and is replaced
@@ -110,12 +165,21 @@ void plan_options(cpp_reader *reader)
 {
     if (preprocess_options) preprocess_options(reader);
     frontend_plan plan;
+    plan.defaults.push_back("6" + hex_encode(executable_checksum, sizeof executable_checksum));
     bool ok = true;
     for (unsigned i = 0; i < save_decoded_options_count; ++i) {
         const auto &option = save_decoded_options[i];
         if ((option.opt_index == OPT_SPECIAL_input_file || option.opt_index == OPT_include ||
              option.opt_index == OPT_imacros) && option.arg)
             ok = ok && plan_entry(option.arg, nullptr, -1, &plan);
+        if (option.opt_index == OPT_include && option.arg && *option.arg) {
+            auto source = distcc_gcc_pch_source(reader, option.arg);
+            if (!source.empty()) {
+                ok = ok && plan_entry(source.c_str(), nullptr, -1, &plan);
+                plan.defaults.push_back("8" + hex_encode(option.arg, strlen(option.arg)) + ":" +
+                                        hex_encode(source.data(), source.size()));
+            }
+        }
     }
     ok = ok && distcc_gcc_plan(reader, plan_entry, &plan) &&
          plan_group(plan.defaults) && plan_group(plan.roots);
@@ -128,6 +192,17 @@ void plan_options(cpp_reader *reader)
 void entered_file(void *, void *)
 {
     if (distcc_gcc_input_root(parse_in, input_root.c_str())) {
+        if (!client_checksum.empty() &&
+            memcmp(client_checksum.data(), executable_checksum, sizeof executable_checksum)) {
+            auto *cb = cpp_get_callbacks(parse_in);
+            if (cb && cb->valid_pch) {
+                cb->valid_pch = nullptr;
+                if (!pch_maps.empty()) {
+                    previous_missing_header = cb->missing_header;
+                    cb->missing_header = missing_header;
+                }
+            }
+        }
         if (client_search) distcc_gcc_client_search(parse_in);
         for (const auto &path : cxx_system_dirs)
             distcc_gcc_cxx_system(parse_in, path.c_str());
@@ -150,11 +225,21 @@ int plugin_init(struct plugin_name_args *arguments, struct plugin_gcc_version *v
         input_root = root;
         for (int i = 1; i < arguments->argc; ++i) {
             const auto &arg = arguments->argv[i];
-            if (!strcmp(arg.key, "client-search") && arg.value && !strcmp(arg.value, "1")) {
+            if (!arg.value || !*arg.value) return 1;
+            if (!strcmp(arg.key, "client-checksum")) {
+                if (!client_checksum.empty() || strlen(arg.value) != 2 * sizeof executable_checksum ||
+                    !hex_decode(arg.value, strlen(arg.value), client_checksum)) return 1;
+                continue;
+            }
+            if (!strcmp(arg.key, "pch-map")) {
+                if (!add_pch_map(arg.value)) return 1;
+                continue;
+            }
+            if (!strcmp(arg.key, "client-search") && !strcmp(arg.value, "1")) {
                 client_search = true;
                 continue;
             }
-            if (strcmp(arg.key, "cxx-system") || !arg.value || !*arg.value) return 1;
+            if (strcmp(arg.key, "cxx-system")) return 1;
             cxx_system_dirs.emplace_back(arg.value);
         }
         register_callback(arguments->base_name, PLUGIN_INCLUDE_FILE, entered_file, nullptr);

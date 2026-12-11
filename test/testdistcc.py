@@ -514,6 +514,13 @@ class ScanArgs_Case(SimpleDistCC_Case):
     '''Test understanding of gcc command lines.'''
     def runtest(self):
         cases = [("gcc -c hello.c", "distribute", "hello.c", "hello.o"),
+                 ("gcc -x c-header -c prefix.c -o out.o", "local"),
+                 ("g++ -x c++-header -c cmake_pch.hxx.cxx -o out.o", "local"),
+                 ("gcc -xobjective-c-header -c prefix.m -o out.o", "local"),
+                 ("g++ -xobjective-c++-header -c prefix.mm -o out.o", "local"),
+                 ("gcc -c hello.c -o out.h.gch", "local"),
+                 ("g++ -c hello.cc -oout.pch", "local"),
+                 ("gcc -E -fpch-preprocess hello.c", "local"),
                  ("clang -mllvm -openmp-opt-disable -c hello.c -o hello.o", "distribute", "hello.c", "hello.o"),
                  ("gcc hello.c", "local"),
                  ("gcc -o /tmp/hello.o -c ../src/hello.c", "distribute", "../src/hello.c", "/tmp/hello.o"),

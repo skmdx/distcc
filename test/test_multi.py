@@ -9,17 +9,23 @@ from test_broker import BrokerTestCase
 
 class MultiSourceTest(BrokerTestCase):
     worker_address = "127.0.0.2"
+
+    @classmethod
+    def setUpClass(cls):
+        library = os.environ.get('DISTCC_GCC_SCAN_LIBRARY')
+        cls.daemon_env = {'DISTCC_GCC_SCAN_LIBRARY': library} if library else {}
+        super().setUpClass()
+        if not library:
+            directory = subprocess.check_output([cls.cc, '-print-file-name=plugin'], text=True).strip()
+            library = str(Path(directory) / 'distcc_gcc_scan.so')
+        if not Path(library).is_file():
+            raise unittest.SkipTest('The selected GCC dependency module must be built first')
+        cls.module = library
+
     def setUp(self):
         super().setUp()
         self.start_broker(hosts=' '.join(self.host(i, ',tcp') for i in range(len(self.ports))))
-        library = os.environ.get('DISTCC_GCC_SCAN_LIBRARY')
-        if not library:
-            directory = subprocess.check_output(['gcc', '-print-file-name=plugin'], text=True).strip()
-            library = str(Path(directory) / 'distcc_gcc_scan.so')
-        if not Path(library).is_file():
-            self.skipTest('The selected GCC dependency module must be built first')
-        self.env = dict(self.env,
-                        DISTCC_GCC_SCAN_LIBRARY=library, DISTCC_FRONTEND_REMOTE="1",
+        self.env = dict(self.env, DISTCC_GCC_SCAN_LIBRARY=self.module, DISTCC_FRONTEND_REMOTE="1",
                         DISTCC_FRONTEND_ROOTS=str(self.root),
                         PATH=str(self.build) + os.pathsep + os.environ['PATH'])
         self.first = self.root / 'first.cpp'

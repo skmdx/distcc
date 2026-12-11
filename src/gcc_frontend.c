@@ -46,7 +46,7 @@ char *dcc_plan_key(char **argv, const char *input)
     XXH3_state_t hash;
     XXH3_128bits_reset(&hash);
 #define ADD(s) XXH3_128bits_update(&hash, (s), strlen(s)+1)
-    ADD("gcc-plan-1"); ADD(context); ADD(cwd); ADD(extension);
+    ADD("gcc-plan-2"); ADD(context); ADD(cwd); ADD(extension);
     if (parent) XXH3_128bits_update(&hash, input, parent-input+1);
     else ADD(".");
     unsigned inputs = 0, compile = 0, preprocess = 0, assembly = 0;

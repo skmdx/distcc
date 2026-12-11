@@ -110,7 +110,6 @@ static int dcc_run_job(int in_fd, int out_fd, enum dcc_protover protover,
 static int add_system_includes(char ***argv, const char *root, char **defaults)
 {
     char **args = NULL;
-    char path[PATH_MAX];
     int ret = EXIT_PROTOCOL_ERROR;
     unsigned count = 0;
     while (defaults[count] && *defaults[count]) ++count;
@@ -122,13 +121,31 @@ static int add_system_includes(char ***argv, const char *root, char **defaults)
     char *option;
     unsigned preinclude_end = 1;
     for (unsigned i = 0; i < count; ++i) {
-        unsigned kind, length;
-        kind = (unsigned char)defaults[i][0] - '0';
-        length = strlen(defaults[i]+1);
-        if (!length || length >= sizeof(path) ||
+        unsigned kind = (unsigned char)defaults[i][0] - '0';
+        const char *path = defaults[i] + 1;
+        size_t length = strlen(path);
+        if (kind == 6 || kind == 8) {
+            const char *hex = "0123456789abcdef";
+            size_t first = strspn(path, hex);
+            if (kind == 6) {
+                if (length != 32 || first != length) goto done;
+            } else {
+                if (length > 4 * PATH_MAX + 1 || !first || first % 2 ||
+                    path[first] != ':') goto done;
+                size_t second = length - first - 1;
+                if (!second || second % 2 || strspn(path + first + 1, hex) != second)
+                    goto done;
+            }
+            if (asprintf(&option, "-fplugin-arg-distcc_gcc_scan-%s=%s",
+                         kind == 6 ? "client-checksum" : "pch-map", path) < 0) {
+                ret = EXIT_OUT_OF_MEMORY;
+                goto done;
+            }
+            dcc_argv_append(args, option);
+            continue;
+        }
+        if (!length || length >= PATH_MAX ||
             (kind != 0 && kind != 3 && kind != 4 && kind != 5 && kind != 7)) goto done;
-        memcpy(path, defaults[i]+1, length);
-        path[length] = 0;
         if (kind == 3) {
             // GCC's target preinclude precedes user -include operands. In
             // particular their PCH validation observes its macro definitions.

@@ -342,6 +342,8 @@ int dcc_scan_args(char *argv[], char **input_file, char **output_file,
 		       || !strcmp(a, "-fprofile-correction")) {
                 rs_log_info("compiler will emit/use profile info; must be local");
                 return EXIT_DISTCC_FAILED;
+            } else if (!strcmp(a, "-fpch-preprocess")) {
+                return EXIT_DISTCC_FAILED;
             } else if (!strcmp(a, "-frepo")) {
                 rs_log_info("compiler will emit .rpo files; must be local");
                 return EXIT_DISTCC_FAILED;
@@ -353,7 +355,7 @@ int dcc_scan_args(char *argv[], char **input_file, char **output_file,
                 return EXIT_DISTCC_FAILED;
             } else if (str_startswith("-x", a)) {
                 const char *language = a[2] ? a + 2 : argv[++i];
-                if (!language ||
+                if (!language || str_endswith("-header", language) ||
                     (!str_startswith("c", language) &&
                      !str_startswith("objective-c", language) &&
                      strcmp("assembler", language) && strcmp("assembler-with-cpp", language) &&
@@ -387,6 +389,8 @@ int dcc_scan_args(char *argv[], char **input_file, char **output_file,
                 *input_file = a;
             } else if (str_endswith(".o", a)) {
               GOT_OUTPUT:
+                if (!a || str_endswith(".gch", a) || str_endswith(".pch", a))
+                    return EXIT_DISTCC_FAILED;
                 rs_trace("found object/output file \"%s\"", a);
                 if (*output_file) {
                     rs_log_info("called for link?  i give up");
