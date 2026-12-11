@@ -1,5 +1,6 @@
 """Real compiler equivalence and lifecycle through the broker's worker cache."""
 import concurrent.futures
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,8 @@ import select
 import shlex
 import shutil
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import time
@@ -1207,6 +1210,196 @@ int main() {
                             self.assertIn(b'forced_decl_after_push', res.stderr)
                     elif i == 2:
                         self.assertIn(b'distcc pch: hit dir=', res.stderr)
+
+    def seed_pch_hierarchy(self):
+        capacity = self.peer(stats_response(cpus=4, jobs=4, cores=4))
+        host = self.host(0, f',tcp,stats={capacity.port}')
+        self.start_local(host)
+        self.compiler = shutil.which('clang++')
+        if not self.compiler:
+            self.skipTest('clang++ unavailable')
+        self.cache = self.work/'pch'
+        self.env.update(DISTCC_HOSTS=host, DISTCC_PCH_DIR=str(self.cache),
+                        DISTCC_PCH_VERBOSE='1', DISTCC_PCH_MIN_MS='0')
+        # Dropping the outer header during refinement retains a substantial
+        # shared inner header and necessarily produces a different AST.
+        for name, inner, count in [('common', None, 600), ('base', 'common', 100),
+                                   ('part', None, 400), ('sub', 'part', 80), ('dir', None, 40)]:
+            contents = '#pragma once\n' + (f'#include "{inner}.h"\n' if inner else '')
+            (self.work/f'{name}.h').write_text(contents + ''.join(
+                f'struct {name}_{i} {{ int value; }};\n' for i in range(count)))
+        for i in range(4):
+            self.compile_pch_case(f'seed/{i}', 'seed', ['base'])
+        for i in range(5):
+            hit = self.compile_pch_case(f'module/{i}', 'seed', ['base', 'sub'])
+        self.assertIn(b'distcc pch: hit sub=', hit)
+        self.assertIn(b'(chained)', hit)
+        base_meta, = self.cache.glob('b_*.meta')
+        base, _ = self.pch_paths(base_meta)
+        children = [p for p in self.cache.glob('s_*.meta') if self.pch_paths(p)[1] == base]
+        child_meta, = children
+        return base_meta, base, child_meta
+
+    def compile_pch_case(self, directory, name, headers, extra=(), env=None):
+        directory = self.work/directory
+        directory.mkdir(parents=True, exist_ok=True)
+        src = directory/(name + '.cpp')
+        src.write_text(''.join(f'#include "{h}.h"\n' for h in headers) +
+                       ''.join(f'static_assert(sizeof({h}_0) == sizeof(int));\n' for h in headers) +
+                       'int result() { return 42; }\n')
+        dep = src.with_suffix('.d')
+        result = subprocess.run([self.build/'distcc', self.compiler, '-I', directory, '-I', self.work,
+                                 *extra, '-MD', '-MF', dep, '-c', src, '-o', src.with_suffix('.o')],
+                                env=self.env if env is None else env, cwd=self.work,
+                                capture_output=True, timeout=45)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotRegex(result.stderr, rb'is out of date|unable to read PCH file')
+        dependencies = dep.read_text()
+        self.assertNotIn('.pch', dependencies)
+        for header in headers:
+            self.assertIn(header + '.h', dependencies)
+        return result.stderr
+
+    @staticmethod
+    def pch_paths(meta):
+        data = meta.read_bytes()
+        offset = 16  # magic, format version and digest precede two length-prefixed paths
+        paths = []
+        for _ in range(2):
+            length, = struct.unpack_from('=I', data, offset)
+            offset += 4
+            paths.append(os.fsdecode(data[offset:offset + length]))
+            offset += length
+        return meta.parent/paths[0], Path(paths[1]) if paths[1] else None
+
+    def test_auto_pch_inflight_chained_refinement(self):
+        base_meta, old_base, child_meta = self.seed_pch_hierarchy()
+        old_child, parent = self.pch_paths(child_meta)
+        self.assertEqual(parent, old_base)
+        old_stat = old_base.stat()
+        self.env['DISTCC_PCH_CACHE_MB'] = '64'
+        sidecars = [child_meta.with_suffix(ext) for ext in ('.obs', '.lock')]
+        self.assertTrue(all(p.is_file() for p in sidecars))
+
+        # Stop the actual frontend on its hit diagnostic, after prepare has
+        # selected the child and before Clang opens it for the final action.
+        library = self.work/'barrier.so'
+        subprocess.run([self.compiler, '-shared', '-fPIC', '-x', 'c', '-', '-o', library],
+                       input=b'''
+#define _GNU_SOURCE
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <sys/un.h>
+#include <unistd.h>
+ssize_t write(int fd, const void *data, size_t len) {
+    const char marker[] = "distcc pch: hit sub=";
+    if (fd == STDERR_FILENO && memmem(data, len, marker, sizeof(marker)-1)) {
+        struct sockaddr_un addr = { .sun_family = AF_UNIX };
+        const char *path = getenv("PCH_TEST_BARRIER");
+        int sock = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        char resume;
+        if (!path || strlen(path) >= sizeof(addr.sun_path) || sock < 0) _exit(90);
+        strcpy(addr.sun_path, path);
+        if (connect(sock, (struct sockaddr *)&addr, sizeof(addr)) || read(sock, &resume, 1) != 1)
+            _exit(91);
+        close(sock);
+    }
+    return syscall(SYS_write, fd, data, len);
+}
+''', check=True)
+        helper = self.work/'barrier-clang'
+        helper.write_text('#!/bin/sh\nexport LD_PRELOAD=' + shlex.quote(str(library)) +
+                          '\nexec ' + shlex.quote(str(self.build/'distcc-clang')) + ' "$@"\n')
+        helper.chmod(0o755)
+        gate = str(self.work/'gate')
+        paused_env = dict(self.env, DISTCC_CLANG_DRIVER=str(helper), PCH_TEST_BARRIER=gate)
+        with socket.socket(socket.AF_UNIX) as listener, concurrent.futures.ThreadPoolExecutor(1) as pool:
+            listener.bind(gate)
+            listener.listen()
+            listener.settimeout(15)
+            consumer = pool.submit(self.compile_pch_case, 'module/paused', 'consume',
+                                   ['base', 'sub'], env=paused_env)
+            conn, _ = listener.accept()
+            with conn:
+                for pinned in (old_base, old_child):
+                    with pinned.open('rb') as f, self.assertRaises(BlockingIOError):
+                        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                for i in range(4):
+                    refined = self.compile_pch_case(f'refine/{i}', 'miss', ['common'])
+                self.assertIn(b'distcc pch: built stem=b_', refined)
+                new_base, _ = self.pch_paths(base_meta)
+                self.assertNotEqual(old_base, new_base)
+                self.assertNotEqual(old_stat.st_size, new_base.stat().st_size)
+                self.assertNotEqual(old_stat.st_mtime_ns, new_base.stat().st_mtime_ns)
+                hit = self.compile_pch_case('fresh/reader', 'consume', ['common'])
+                self.assertIn(b'distcc pch: hit base=', hit)
+                self.publish_unrelated_pch(0)
+                self.assertEqual(self.pch_paths(child_meta), (old_child, old_base))
+                self.assertEqual((old_base.stat().st_size, old_base.stat().st_mtime_ns),
+                                 (old_stat.st_size, old_stat.st_mtime_ns))
+                conn.sendall(b'x')
+            self.assertIn(b'(chained)', consumer.result())
+        self.publish_unrelated_pch(1)
+        self.assertLess(sum(p.stat().st_blocks * 512 for p in self.cache.iterdir()), 16 << 20)
+        self.assertFalse(old_base.exists())
+        for path in [old_child, child_meta, *sidecars]:
+            self.assertFalse(path.exists(), path)
+        self.assertEqual(self.pch_paths(base_meta)[0], new_base)
+        self.assertTrue(new_base.is_file())
+        self.assert_pch_links()
+
+    def publish_unrelated_pch(self, group):
+        for i in range(3):
+            result = self.compile_pch_case('pressure', f'{group}_{i}', ['common'], [f'-DGROUP={group}'])
+        self.assertIn(b'built stem=d_', result)
+
+    def assert_pch_links(self):
+        for meta in self.cache.glob('*.meta'):
+            pch, parent = self.pch_paths(meta)
+            self.assertTrue(pch.is_file(), meta)
+            if parent:
+                self.assertTrue(parent.is_file(), meta)
+
+    def test_auto_pch_parallel_refinement_and_pruning(self):
+        base_meta, base, child_meta = self.seed_pch_hierarchy()
+        child, _ = self.pch_paths(child_meta)
+        self.env['DISTCC_PCH_CACHE_MB'] = '2'
+        # Accumulate misses, then release multiple would-be refiners at once.
+        with concurrent.futures.ThreadPoolExecutor(6) as pool:
+            for root, headers, meta, old in [('module', ['base', 'part'], child_meta, child),
+                                              ('refine', ['common'], base_meta, base)]:
+                for i in range(3):
+                    self.compile_pch_case(f'{root}/miss{i}', 'train', headers)
+                jobs = [pool.submit(self.compile_pch_case, f'{root}/race{i}', 'compile', headers)
+                        for i in range(8)]
+                results = [job.result() for job in jobs]
+                self.assertEqual(sum(b'built stem=' + meta.stem.encode() in r for r in results), 1)
+                self.assertNotEqual(self.pch_paths(meta)[0], old)
+            jobs, writers = [], []
+            for group in range(10):
+                # Each directory publishes its own leaf, while other workers
+                # consume/refine entries in the same quota domain.
+                for i in range(2):
+                    self.compile_pch_case(f'pressure/{group}', f'train{i}', ['common', 'dir'],
+                                          [f'-DGROUP={group}'])
+                writers.append(pool.submit(self.compile_pch_case, f'pressure/{group}', 'build',
+                                           ['common', 'dir'], [f'-DGROUP={group}']))
+                for i in range(4):
+                    jobs.append(pool.submit(self.compile_pch_case, f'module/{i}', f'run{group}',
+                                            ['common', 'part'] if i % 2 else ['base', 'sub']))
+            for job in jobs:
+                job.result()
+            stems = set()
+            for writer in writers:
+                match = re.search(rb'built stem=(d_\S+)', writer.result())
+                self.assertIsNotNone(match)
+                stems.add(match[1].decode())
+            self.assertTrue(any(not (self.cache/(stem + '.meta')).exists() for stem in stems),
+                            'quota pressure must evict a published, independent directory entry')
+        self.assertFalse(base.exists())
+        self.assert_pch_links()
 
     def test_auto_pch_soundness_and_visibility(self):
         capacity = self.peer(stats_response(cpus=4, jobs=4, cores=4))
