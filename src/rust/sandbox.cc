@@ -2,8 +2,17 @@
 #include "rust/probe.h"
 #include "rust/runtime.hh"
 #include "rust/api.h"
+#include <linux/capability.h>
 #include <seccomp.h>
+#include <sys/syscall.h>
 namespace rust {
+static bool has_effective_cap(int cap) {
+    struct __user_cap_header_struct hdr = {_LINUX_CAPABILITY_VERSION_3, 0};
+    struct __user_cap_data_struct data[2] = {};
+    if (syscall(SYS_capget, &hdr, data) != 0)
+        return false;
+    return (data[cap / 32].effective & (1U << (cap % 32))) != 0;
+}
 static Fd namespace_filter(bool inherit) {
     Fd filter(dcc_job_memfd("rust-probe-filter"));
     auto rules = seccomp_init(SCMP_ACT_ALLOW);
@@ -26,7 +35,23 @@ void Sandbox::mount(const fs::path &from, const fs::path &to, bool writable) {
     args.insert(args.end(), {writable ? "--bind" : "--ro-bind", from, to});
 }
 Sandbox::Sandbox(Root policy, const fs::path &tree)
-    : filter(namespace_filter(policy != Root::ResidentLLVM)), args{"/usr/bin/bwrap", "--unshare-all", "--die-with-parent"} {
+    : filter(namespace_filter(policy != Root::ResidentLLVM)), args{"/usr/bin/bwrap"} {
+    // Unsharing the user namespace as root maps only uid 0, which prevents
+    // traversing host directories owned by another uid (such as Portage's
+    // 0700 workdir during root-run src_install). Keep the host user namespace
+    // when privileged and drop all capabilities except DAC access.
+    if ((policy == Root::Host || policy == Root::HostWithOutputs) &&
+        geteuid() == 0 && has_effective_cap(CAP_SYS_ADMIN)) {
+        args.insert(args.end(), {"--unshare-ipc", "--unshare-pid", "--unshare-net",
+                                 "--unshare-uts", "--unshare-cgroup-try", "--cap-drop", "ALL"});
+        if (has_effective_cap(CAP_DAC_OVERRIDE))
+            args.insert(args.end(), {"--cap-add", "CAP_DAC_OVERRIDE"});
+        if (has_effective_cap(CAP_DAC_READ_SEARCH))
+            args.insert(args.end(), {"--cap-add", "CAP_DAC_READ_SEARCH"});
+    } else {
+        args.push_back("--unshare-all");
+    }
+    args.push_back("--die-with-parent");
     if (env("SANDBOX_ON") == "1") {
         // Keep preloads out of namespace setup. bwrap prepares the payload
         // environment before writing uid_map. Host probes inherit Portage's

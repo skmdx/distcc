@@ -2923,6 +2923,33 @@ pub fn read_only() -> bool {
         self.assertIn('original diagnostic', err)
         self.assertFalse(outputs)
 
+    @unittest.skipUnless(shutil.which('unshare') and shutil.which('sandbox') and shutil.which('strace'),
+                         'unshare, Portage sandbox, and strace required')
+    def test_root_host_sandbox_keeps_user_namespace(self):
+        source = self.work / 'root_probe.rs'
+        source.write_text('pub fn answer() -> u32 { 42 }\n')
+        out = self.work / 'root_out'
+        out.mkdir()
+        trace = self.work / 'root_bwrap.trace'
+        env = dict(self.env, SANDBOX_WRITE=str(self.root),
+                   SANDBOX_LOG=str(self.work / 'root_sandbox.log'),
+                   SANDBOX_DEBUG_LOG=str(self.work / 'root_sandbox.debug'))
+        cmd = ['unshare', '--user', '--map-root-user',
+               'strace', '-f', '-e', 'trace=execve', '-s', '4096', '-o', str(trace),
+               'sandbox', str(self.build / 'distcc'), self.rustc,
+               '--crate-name=root_probe', '--crate-type=rlib',
+               '-Ctarget-cpu=native', '--out-dir', str(out), str(source)]
+        result = subprocess.run(cmd, cwd=self.work, env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('distcc-rust: compiled on ', result.stderr)
+        bwrap_execs = [line for line in trace.read_text().splitlines()
+                       if 'execve("/usr/bin/bwrap"' in line]
+        self.assertTrue(bwrap_execs, trace.read_text())
+        for line in bwrap_execs:
+            self.assertNotIn('--unshare-all', line)
+            self.assertNotIn('--unshare-user', line)
+            self.assertIn('--cap-drop", "ALL"', line)
+
 
 if __name__ == '__main__':
     unittest.main()
