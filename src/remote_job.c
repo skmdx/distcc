@@ -19,6 +19,7 @@
 #include "distcc.h"
 #include "hosts.h"
 #include "broker.h"
+#include "broker_protocol.h"
 #include "job.h"
 #include "tcp_job.h"
 #include "file_cache.h"
@@ -395,7 +396,7 @@ int dcc_transfer_prepared(struct dcc_job *job, char **files, const char *output,
     struct dcc_hostdef *host = NULL;
     int lease = -1, ret;
     for (;;) {
-        if ((ret = dcc_broker_acquire(&host, &lease, 1, 0, hint, &queued_fd))) goto done;
+        if ((ret = dcc_broker_acquire(&host, &lease, 1, failures ? CLIENT_FRESH : 0, hint, &queued_fd))) goto done;
         if (!host->tcp_jobs) { ret = EXIT_PROTOCOL_ERROR; goto done; }
         if (job->dispatched_remote) {
             int is_remote = host->mode != DCC_MODE_LOCAL;
@@ -425,12 +426,13 @@ int dcc_transfer_prepared(struct dcc_job *job, char **files, const char *output,
         if (dcc_thread_cancelled()) goto done;
         if (job->metadata_published) { dcc_broker_failed(host); goto done; }
         /* A pooled connection can close between acquisition and BEGIN. Job
-         * inputs are immutable and no result has been published: retry once
-         * through a fresh reservation, including when local fallback is off. */
+         * inputs are immutable and no result has been published: retry on a
+         * genuinely fresh connection (CLIENT_FRESH), including when local
+         * fallback is off. */
         if (ret == EXIT_BUSY) dcc_broker_defer(host);
         else {
             dcc_broker_failed(host);
-            if (failures++ || ret != EXIT_IO_ERROR) goto done;
+            if (failures++ >= 2 || ret != EXIT_IO_ERROR) goto done;
             rs_log_warning("retrying file job on a fresh connection");
         }
         dcc_job_result_free(result);

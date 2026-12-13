@@ -602,7 +602,7 @@ static int decode_request(const struct packet *packet, size_t size, int fd,
 {
     const struct broker_request_hdr *hdr = &packet->header;
     unsigned op = hdr->command;
-    if (hdr->version != BROKER_VERSION || (hdr->flags & ~(CLIENT_COMPILE | CLIENT_FRONTEND))) return 0;
+    if (hdr->version != BROKER_VERSION || (hdr->flags & ~(CLIENT_COMPILE | CLIENT_FRONTEND | CLIENT_FRESH))) return 0;
     if ((hdr->flags & CLIENT_FRONTEND) && op != ACQUIRE_READY) return 0;
     if (hdr->flags && op != ACQUIRE_CPP && op != ACQUIRE_READY && op != ACQUIRE_POOL) return 0;
     const uint8_t *data = packet->data;
@@ -771,7 +771,8 @@ static int dispatch(struct broker *broker, struct client *client, double now, st
     if (!choice.direct && p->host->mode == DCC_MODE_TCP) {
         client->admission = !p->host->tcp_jobs && client->command != ACQUIRE &&
                             p->admission_supported && p->pool_supported >= 0;
-        client->net = client->command != ACQUIRE ? pool_take(broker, choice.peer) : -1;
+        client->net = (client->command != ACQUIRE && !(client->flags & CLIENT_FRESH))
+                      ? pool_take(broker, choice.peer) : -1;
         client->pooled = client->net >= 0;
         client->reused = client->pooled;
         if (p->host->tcp_jobs) client->pooled = 1;

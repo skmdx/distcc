@@ -137,8 +137,12 @@ static int broker_request(uint8_t command, uint8_t flags, struct reply *reply, i
         parts[1] = (struct iovec){&local_limit, sizeof(local_limit)};
     int fd = dcc_session_call(&header, parts, 2, (struct iovec){reply, sizeof(*reply)},
                               net, NULL, queued_fd, 0, decode_schedule);
-    if (fd < 0)
-        rs_log_error("local broker request failed (command=%u): %s", command, strerror(errno));
+    if (fd < 0) {
+        if (errno == ECANCELED)
+            rs_trace("local broker request canceled (command=%u)", command);
+        else
+            rs_log_error("local broker request failed (command=%u): %s", command, strerror(errno));
+    }
     return fd;
 }
 
