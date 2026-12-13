@@ -184,7 +184,9 @@ int dcc_native_worker(int control, int (*execute)(int, unsigned), int (*plan)(in
                 // Cancellation can remove the execution worker's group while
                 // this request is queued. Contain that failure to its child;
                 // it must not terminate the other users of this frontend.
-                if (setpgid(pid, group) && errno != ESRCH) kill(pid, SIGKILL);
+                // EACCES means the child already passed setpgid(0, request.group)
+                // and called execve() (e.g. an external linker in operation 'B').
+                if (setpgid(pid, group) && errno != ESRCH && errno != EACCES) kill(pid, SIGKILL);
                 if (!watch(jobs.at(pid).peer, uint64_t(pid)+2)) return 1;
             } else {
                 auto found = jobs.find(id-2);

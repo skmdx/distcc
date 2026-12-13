@@ -1645,6 +1645,33 @@ ssize_t write(int fd, const void *data, size_t len) {
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertNotIn(b'distcc pch:', res.stderr)
 
+    def test_external_linker_exec_does_not_race_setpgid(self):
+        from concurrent.futures import ThreadPoolExecutor
+        self.start_local()
+        lld = shutil.which('ld.lld')
+        if not lld:
+            self.skipTest('ld.lld required')
+        src = self.work / 'link_race.c'
+        obj = self.work / 'link_race.o'
+        src.write_text('int main(void) { return 0; }\n')
+        res = self.command(['-c', str(src), '-o', str(obj)])
+        self.assertEqual(res.returncode, 0, res.stderr)
+        wrapper_dir = self.work / 'custom-ld'
+        wrapper_dir.mkdir()
+        wrapper = wrapper_dir / 'ld.lld'
+        wrapper.write_text(f'#!/bin/sh\nexec "{lld}" "$@"\n')
+        wrapper.chmod(0o755)
+
+        def link_one(i):
+            out = self.work / f'link_race_{i}'
+            return self.command(['-fuse-ld=lld', '-B', str(wrapper_dir), str(obj), '-o', str(out)])
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(link_one, range(24)))
+        for i, r in enumerate(results):
+            self.assertEqual(r.returncode, 0, f'link {i} failed ({r.returncode}): {r.stderr}')
+            self.assertEqual(subprocess.run([str(self.work / f'link_race_{i}')]).returncode, 0)
+
 
 if __name__ == '__main__':
     unittest.main()
