@@ -873,6 +873,7 @@ extern "C" { fn step(x: u64) -> u64; }
         self.assertIn('no worker with the required Rust host ABI', fallback.stderr)
         self.assertIn('distcc-rust-cgu: completed ', fallback.stderr)
         self.assertNotIn('distcc-rust: compiled on', fallback.stderr)
+        self.assertNotIn('local broker request failed', fallback.stderr)
         self.assertGreater(self.completed_jobs()[0], before[0])
         self.assertEqual(self.completed_jobs()[1], before[1])
         subprocess.run([program],check=True)
@@ -887,7 +888,36 @@ extern "C" { fn step(x: u64) -> u64; }
         self.assertEqual(fallback_offline.returncode, 0, fallback_offline.stderr)
         self.assertIn('no worker with the required Rust host ABI', fallback_offline.stderr)
         self.assertIn('distcc-rust-cgu: completed ', fallback_offline.stderr)
+        self.assertNotIn('local broker request failed', fallback_offline.stderr)
         subprocess.run([program],check=True)
+
+    def test_host_feature_probe_strips_allocator_preloads(self):
+        fake_alloc = self.work / 'libjemalloc.so.2'
+        keep_shim = self.work / 'keep_shim.so'
+        marker = self.work / 'keep_shim.seen'
+        alloc_src = self.work / 'fake_alloc.c'
+        keep_src = self.work / 'keep_shim.c'
+        alloc_src.write_text('#include <stdlib.h>\n#include <unistd.h>\n'
+                             '__attribute__((constructor)) static void trap(void) {\n'
+                             '  if (getenv("DISTCC_RUST_NATIVE")) _exit(99);\n}\n')
+        keep_src.write_text('#include <fcntl.h>\n#include <stdlib.h>\n#include <unistd.h>\n'
+                            '__attribute__((constructor)) static void mark(void) {\n'
+                            '  const char *p = getenv("DISTCC_TEST_KEEP_MARKER");\n'
+                            '  if (p && getenv("DISTCC_RUST_NATIVE")) {\n'
+                            '    int fd = open(p, O_CREAT | O_WRONLY, 0600);\n'
+                            '    if (fd >= 0) close(fd);\n  }\n}\n')
+        for src, out in ((alloc_src, fake_alloc), (keep_src, keep_shim)):
+            subprocess.run(['cc', '-shared', '-fPIC', str(src), '-o', str(out)], check=True)
+        self.addCleanup(self.restart_server, self.build / 'distccd')
+        self.restart_server(self.build / 'distccd',
+                            LD_PRELOAD=f'{fake_alloc}:{keep_shim}',
+                            DISTCC_TEST_KEEP_MARKER=str(marker),
+                            DISTCCD_RUSTC=self.rustc)
+        stats = self.get_stats(self.stats_ports[0])
+        record = re.search(r'^dcc_rust_host_features (.+)$', stats, re.M)
+        assert record is not None, stats
+        self.assertNotEqual(record[1].strip(), '-', stats)
+        self.assertTrue(marker.exists(), 'non-allocator preload was not preserved')
 
     def test_same_triple_mixed_compilers_route_whole_crates_and_cgus(self):
         deploy = runpy.run_path(str(SOURCE/'packaging/gentoo/deploy.py'))

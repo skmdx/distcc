@@ -101,9 +101,40 @@ void Sandbox::command(const Words &argv) {
     args.insert(args.end(), {"--remount-ro", "/", "--"});
     args.insert(args.end(), argv.begin(), argv.end());
 }
+static bool allocator_preload(const string &entry) {
+    string name = fs::path(entry).filename().string();
+    for (const char *prefix : {"libjemalloc", "libtcmalloc", "libmimalloc"}) {
+        size_t n = strlen(prefix);
+        if (name.size() > n && name.compare(0, n, prefix) == 0 &&
+            (name[n] == '.' || name[n] == '_' || name[n] == '-'))
+            return true;
+    }
+    return false;
+}
+static string filtered_preload(const string &preload) {
+    string kept;
+    size_t i = 0;
+    while (i < preload.size()) {
+        size_t start = preload.find_first_not_of(" \t:", i);
+        if (start == string::npos)
+            break;
+        size_t end = preload.find_first_of(" \t:", start);
+        string entry = preload.substr(start, end == string::npos ? string::npos : end - start);
+        i = end == string::npos ? preload.size() : end + 1;
+        if (!allocator_preload(entry))
+            kept += (kept.empty() ? "" : " ") + entry;
+    }
+    return kept;
+}
 int run_probe(const Words &cmd, Env envs, const fs::path &outputs, bool isolate, int out, int err,
               std::vector<int> inherited) {
-    envs["LD_PRELOAD"] = native_library().string() + " " + env("LD_PRELOAD");
+    // rustc-bin statically embeds its own jemalloc exporting malloc/free.
+    // Preloading an external allocator alongside C++ distcc-rust-native.so
+    // splits operator new/delete across two allocators and crashes rustc.
+    string preload = native_library().string();
+    if (string extra = filtered_preload(env("LD_PRELOAD")); !extra.empty())
+        preload += " " + extra;
+    envs["LD_PRELOAD"] = preload;
     // Portage can trace rustc without forwarding LD_PRELOAD. Install the
     // instrumentation and caller's preload together at the confined exec.
     if (!isolate && env("SANDBOX_ON") != "1")
