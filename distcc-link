@@ -1321,7 +1321,9 @@ def main():
                 compiler = shutil.which(command[0]) or command[0]
                 compiler = str(Path(compiler).absolute())
                 options = [] if distributed else ['--thinlto-distributor=' + helper,
-                                                  '--thinlto-remote-compiler=' + compiler]
+                                                  '--thinlto-remote-compiler=' + compiler,
+                                                  '--thinlto-remote-compiler-prepend-arg=--no-default-config',
+                                                  '--thinlto-remote-compiler-prepend-arg=-fno-pic']
                 if offload:
                     wrapper = Path(__file__).resolve().with_name('distcc-linker-wrapper')
                     invocation = [str(wrapper),

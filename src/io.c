@@ -110,9 +110,14 @@ int dcc_get_thread_cancel_fd(void) { return dcc_thread_cancel_fd; }
 
 int dcc_thread_cancelled(void)
 {
-    if (dcc_thread_cancel_fd < 0) return 0;
-    struct pollfd p = {dcc_thread_cancel_fd, POLLIN, 0};
-    return poll(&p, 1, 0) > 0 && (p.revents & POLLIN) != 0;
+    struct pollfd fds[2];
+    nfds_t n = 0;
+    if (dcc_client_cancel_fd >= 0) fds[n++] = (struct pollfd){dcc_client_cancel_fd, POLLIN, 0};
+    if (dcc_thread_cancel_fd >= 0) fds[n++] = (struct pollfd){dcc_thread_cancel_fd, POLLIN, 0};
+    if (!n || poll(fds, n, 0) <= 0) return 0;
+    for (nfds_t i = 0; i < n; ++i)
+        if (fds[i].revents) return 1;
+    return 0;
 }
 
 int dcc_poll_cancelable(struct pollfd *p, int timeout_ms)

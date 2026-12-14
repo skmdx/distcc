@@ -64,7 +64,8 @@ Request LinkFiles::request(const string &description, const string &compiler) {
     }
     Request result = parse_request(data);
     require(result.linker_output == linked.string() && result.outputs.empty(), "unexpected ThinLTO link output");
-    require(result.args.size() >= 2 && result.args[0] == compiler && result.args[1] == "-c" &&
+    require(result.args.size() >= 2 && result.args[0] == compiler &&
+            std::find(result.args.begin() + 1, result.args.end(), "-c") != result.args.end() &&
             std::none_of(result.args.begin(), result.args.end(), [](const string &s) { return !s.empty() && s.front() == '@'; }),
             "unexpected ThinLTO compiler arguments");
     std::set<string> outputs;

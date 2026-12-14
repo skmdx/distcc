@@ -154,7 +154,7 @@ static int run_link(char **argv, char **args, int errors, int bytes, int offload
     uint64_t cpu = 0;
     clock_gettime(CLOCK_MONOTONIC, &start);
     if (distributed && !supplied && collect_dtlto_args(argv, args, n, &extra, &extra_count)) goto out;
-    cmd = calloc((size_t)n + 6 + extra_count, sizeof(*cmd));
+    cmd = calloc((size_t)n + 8 + extra_count, sizeof(*cmd));
     if (!cmd) goto out;
     cmd[i++] = argv[0];
     cmd[i++] = offload ? dcc_helper_path("distcc-linker-wrapper", wrapper) : args[0];
@@ -175,6 +175,11 @@ static int run_link(char **argv, char **args, int errors, int bytes, int offload
     for (int j = 1; j < n; ++j) cmd[i++] = args[j];
     if (transport) {
         cmd[i++] = transport; cmd[i++] = compiler;
+        /* LLD DTLTO appends -fpic for PIC/PIE links but omits -fno-pic for
+         * static/relocatable links; neutralize Clang's default PIE and distro
+         * config before LLD's own options. */
+        cmd[i++] = (char *)"--thinlto-remote-compiler-prepend-arg=--no-default-config";
+        cmd[i++] = (char *)"--thinlto-remote-compiler-prepend-arg=-fno-pic";
         for (size_t k = 0; k < extra_count; ++k) cmd[i++] = extra[k];
     }
     struct stat st;

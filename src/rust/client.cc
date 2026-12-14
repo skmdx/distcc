@@ -793,7 +793,9 @@ int finish_links(Result &result, const Invocation &inv, const fs::path &work, co
             box.mount(temporary->dir, temporary->dir, true);
             cmd.insert(cmd.end(), {"--setenv", "TMPDIR", temporary->dir});
             command.emplace_back("-Wl,--thinlto-distributor=" + shim +
-                                 ",--thinlto-remote-compiler=" + binary.string());
+                                 ",--thinlto-remote-compiler=" + binary.string() +
+                                 ",--thinlto-remote-compiler-prepend-arg=--no-default-config"
+                                 ",--thinlto-remote-compiler-prepend-arg=-fno-pic");
             auto declared = work / "dtlto-inputs";
             Fd list(open(declared.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0600));
             for (const auto &path : inv.inputs)

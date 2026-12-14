@@ -396,6 +396,7 @@ int dcc_transfer_prepared(struct dcc_job *job, char **files, const char *output,
     struct dcc_hostdef *host = NULL;
     int lease = -1, ret;
     for (;;) {
+        if (dcc_thread_cancelled()) { ret = EXIT_IO_ERROR; goto done; }
         if ((ret = dcc_broker_acquire(&host, &lease, 1, failures ? CLIENT_FRESH : 0, hint, &queued_fd))) goto done;
         if (!host->tcp_jobs) { ret = EXIT_PROTOCOL_ERROR; goto done; }
         if (job->dispatched_remote) {

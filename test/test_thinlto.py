@@ -1555,6 +1555,63 @@ for _ in range(3):
         check_profiled_link([f'-Wl,--lto-cs-profile-file={profdata}'], out_use)
         self.assertEqual(self.run_command([out_use]).returncode, 0)
 
+    def test_static_relocation_model_and_cancel_does_not_backoff(self):
+        import platform
+        compiler = shutil.which('clang')
+        assert compiler is not None
+        if platform.machine() != 'x86_64':
+            self.skipTest('x86_64 inline asm i-constraint check')
+        self.remote_link_worker('static-reloc')
+        self.env['DISTCC_FALLBACK'] = '0'
+        ext_c = self.work / 'ext_imm.c'
+        ext_c.write_text(
+            'extern int ext_sym;\n'
+            'int read_ext(void) {\n'
+            '    int out;\n'
+            '    asm("movl %c1, %0" : "=r"(out) : "i"(&ext_sym));\n'
+            '    return out;\n'
+            '}\n'
+        )
+        ext_o = ext_c.with_suffix('.o')
+        r = self.run_command([compiler, '-O2', '-flto=thin', '-fno-PIE', '-c', ext_c, '-o', ext_o])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        merged = self.work / 'ext_merged.o'
+        r = self.run_command([self.build / 'distcc', compiler, '-O2', '-flto=thin', '-fno-PIE',
+                              '-no-pie', '-fuse-ld=lld', '-r', '-nostdlib', ext_o, '-o', merged])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('distcc-thinlto: compiled on', r.stderr)
+        # Shared/PIC links must still override the prepended -fno-pic via LLD's -fpic.
+        pic_c = self.work / 'pic_mod.c'
+        pic_c.write_text('extern int ext_sym; int get_ext(void) { return ext_sym; }\n')
+        pic_o = pic_c.with_suffix('.o')
+        r = self.run_command([compiler, '-O2', '-flto=thin', '-fPIC', '-c', pic_c, '-o', pic_o])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        pic_so = self.work / 'libpic_mod.so'
+        r = self.run_command([self.build / 'distcc', compiler, '-O2', '-flto=thin',
+                              '-fuse-ld=lld', '-shared', '-nostdlib', pic_o, '-o', pic_so])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('distcc-thinlto: compiled on', r.stderr)
+        # Failing one ThinLTO backend must cancel sibling remote jobs without blacklisting hosts.
+        siblings = []
+        for i in range(6):
+            src = self.work / f'sib_{i}.c'
+            body = ''.join(f'__attribute__((noinline)) int f{i}_{j}(int x) {{ return x * {j+3} + {i}; }}\n'
+                           for j in range(120))
+            src.write_text(body)
+            obj = src.with_suffix('.o')
+            r = self.run_command([compiler, '-O2', '-flto=thin', '-fno-PIE', '-c', src, '-o', obj])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            siblings.append(obj)
+        lld = Path(compiler).with_name('ld.lld')
+        fail = self.run_command([lld, '--thinlto-distributor=' + str(self.build / 'distcc-thinlto'),
+                                 '--thinlto-remote-compiler=' + compiler,
+                                 '--thinlto-remote-compiler-arg=-fPIE',
+                                 '-r', ext_o, *siblings, '-o', self.work / 'fail_reloc.o'])
+        self.assertNotEqual(fail.returncode, 0)
+        jobs = self.run_command([self.build / 'distcc', '-j'])
+        self.assertEqual(jobs.returncode, 0, jobs.stderr)
+        self.assertGreater(int(jobs.stdout.strip()), 0)
+
 
 if __name__ == '__main__':
     unittest.main()
