@@ -2743,23 +2743,31 @@ class FrontendTest(BrokerTestCase):
         self.assertIn('dcc_memory_reserved_bytes 0\n', state)
 
     def test_remote_frontend_advertises_its_learned_memory_class(self):
-        clang = self.start_frontend(DISTCC_JOB_MEMORY='1536', DISTCC_MEMORY_LEARNING='1')
-        source = self.work/'frontend-memory.c'
+        worker_tmp = self.work / 'worker-tmp'
+        client_dir = self.work / 'client'
+        worker_tmp.mkdir()
+        client_dir.mkdir()
+        clang = self.start_frontend(DISTCC_JOB_MEMORY='1536', DISTCC_MEMORY_LEARNING='1',
+                                    TMPDIR=str(worker_tmp))
+        source = client_dir/'frontend-memory.c'
         source.write_text('int main(void) { return 0; }\n')
-        instrumented, profile = self.work/'instrumented', self.work/'default.profdata'
-        subprocess.run([clang, '-fprofile-generate='+str(self.work), str(source),
+        instrumented, profile = client_dir/'instrumented', client_dir/'default.profdata'
+        subprocess.run([clang, '-fprofile-generate='+str(client_dir), str(source),
                         '-o', str(instrumented)], check=True, capture_output=True)
         subprocess.run([str(instrumented)], check=True)
         subprocess.run([str(Path(clang).parent/'llvm-profdata'), 'merge',
-                        *map(str, self.work.glob('*.profraw')), '-o', str(profile)],
+                        *map(str, client_dir.glob('*.profraw')), '-o', str(profile)],
                        check=True, capture_output=True)
         before = self.get_stats(self.stats_ports[0])
         self.assertEqual(set(required_match(r'dcc_frontend_memory ([\d,]+)', before)[1].split(',')), {'1610612736'})
+        # Restrict client filesystem access to client_dir so the worker must
+        # open the staged profile from its own TMPDIR rather than over RPC.
+        env = dict(self.env, DISTCC_FRONTEND_ROOTS=str(client_dir))
         for index in range(2):
             result = subprocess.run([str(self.build/'distcc'), clang, '-O3', '-c', str(source),
                                      '-fprofile-use='+str(profile),
-                                     '-o', str(self.work/f'frontend-memory-{index}.o')],
-                                    env=self.env, capture_output=True, text=True, timeout=30)
+                                     '-o', str(client_dir/f'frontend-memory-{index}.o')],
+                                    cwd=client_dir, env=env, capture_output=True, text=True, timeout=30)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn('frontend filesystem:', result.stderr)
         after = self.get_stats(self.stats_ports[0])

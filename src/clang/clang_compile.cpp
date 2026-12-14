@@ -163,15 +163,18 @@ static int remote(llvm::ArrayRef<const char *> argv, int fd) {
     invocation->getFrontendOpts().OutputFile = output;
     auto &deps = invocation->getDependencyOutputOpts();
     if (!deps.OutputFile.empty()) deps.OutputFile = dependencies;
-    // LLVM profile readers use physical paths outside the frontend VFS.
+    llvm::IntrusiveRefCntPtr<RemoteFiles> files(new RemoteFiles(dup(fd), cwd, dcc_file_cache_records, client_identity,
+        llvm::sys::path::parent_path(root).str()));
+    // Profile inputs are staged under the worker's job root. Register them as
+    // local files so VFS-backed LLVM profile readers open the worker's copy
+    // instead of querying the client for the worker's temporary path.
     dcc_clang_profile_inputs(invocation->getCodeGenOpts(), [&](std::string &path) {
         if (!llvm::sys::path::is_absolute(path)) path = std::string(cwd) + '/' + path;
         llvm::SmallString<256> normalized(path);
         llvm::sys::path::remove_dots(normalized, true);
         path = std::string(root) + normalized.str().str();
+        files->allowLocalFile(path);
     });
-    llvm::IntrusiveRefCntPtr<RemoteFiles> files(new RemoteFiles(dup(fd), cwd, dcc_file_cache_records, client_identity,
-        llvm::sys::path::parent_path(root).str()));
     if (auto error = files->prepare(*invocation)) {
         llvm::errs() << "distcc: preparing frontend filesystem: " << error.message() << '\n';
         return 1;
