@@ -363,6 +363,18 @@ class PreparedCompilerTest(BrokerTestCase):
                 self.assertEqual(native.returncode, 0, native.stderr)
                 self.assertEqual((result.returncode, result.stdout, result.stderr),
                                  (0, native.stdout, native.stderr))
+        header = self.work / 'extra.h'
+        header.write_text('#define EXTRA_MARKER 1\nint extra = EXTRA_MARKER;\n')
+        extra_inc = self.work / 'extra.inc'
+        extra_inc.write_text('#define INC_MARKER 2\nint inc = INC_MARKER;\n')
+        for extra, extra_flags in ((header, []), (extra_inc, ['-x', 'c'])):
+            with self.subTest(multi_e=extra.name):
+                args = ['-E', *extra_flags, self.source, extra]
+                native = self.run_cc('gcc', args, remote=False)
+                result = self.run_cc('gcc', args)
+                self.assertEqual(native.returncode, 0, native.stderr)
+                self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                 (0, native.stdout, native.stderr))
         trace = (self.work/'client.log').read_text()
         self.assertNotIn('pooled TCP job completed', trace)
         self.assertNotIn('GCC plan memo', trace)

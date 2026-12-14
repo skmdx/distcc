@@ -217,6 +217,35 @@ int dcc_is_literal_option(const char *arg)
            !strcmp(arg, "-dumpdir");
 }
 
+static int is_header_input(const char *sfile)
+{
+    const char *dot = dcc_find_extension_const(sfile);
+    if (!dot) return 0;
+    const char *ext = dot + 1;
+    return !strcmp(ext, "h") || !strcmp(ext, "hh") || !strcmp(ext, "hp") ||
+           !strcmp(ext, "hxx") || !strcmp(ext, "hpp") || !strcmp(ext, "HPP") ||
+           !strcmp(ext, "h++") || !strcmp(ext, "H") || !strcmp(ext, "tcc");
+}
+
+static int has_separate_operand(const char *arg)
+{
+    return !strcmp(arg, "-I") || !strcmp(arg, "-D") || !strcmp(arg, "-U") ||
+           !strcmp(arg, "-A") || !strcmp(arg, "-B") || !strcmp(arg, "-L") ||
+           !strcmp(arg, "-T") || !strcmp(arg, "-u") || !strcmp(arg, "-F") ||
+           !strcmp(arg, "-include") || !strcmp(arg, "-imacros") ||
+           !strcmp(arg, "-isystem") || !strcmp(arg, "-iquote") ||
+           !strcmp(arg, "-idirafter") || !strcmp(arg, "-iprefix") ||
+           !strcmp(arg, "-iwithprefix") || !strcmp(arg, "-iwithprefixbefore") ||
+           !strcmp(arg, "-isysroot") || !strcmp(arg, "--sysroot") ||
+           !strcmp(arg, "-imultilib") || !strcmp(arg, "-iframework") ||
+           !strcmp(arg, "-ivfsoverlay") || !strcmp(arg, "--param") ||
+           !strcmp(arg, "-aux-info") || !strcmp(arg, "-target") ||
+           !strcmp(arg, "--target") || !strcmp(arg, "-wrapper") ||
+           !strcmp(arg, "-Xpreprocessor") || !strcmp(arg, "-Xassembler") ||
+           !strcmp(arg, "-Xlinker") || !strcmp(arg, "-Xarch_host") ||
+           !strcmp(arg, "-Xarch_device");
+}
+
 /**
  * Parse arguments, extract ones we care about, and also work out
  * whether it will be possible to distribute this invocation remotely.
@@ -239,7 +268,7 @@ int dcc_scan_args(char *argv[], char **input_file, char **output_file,
                   char ***ret_newargv, int allow_native)
 {
     int seen_opt_c = 0, seen_opt_s = 0, seen_opt_e = 0;
-    int seen_md = 0, seen_mf = 0, trace_headers = 0;
+    int seen_md = 0, seen_mf = 0, trace_headers = 0, extra_positional = 0;
     int i;
     char *a;
     int ret;
@@ -263,7 +292,7 @@ int dcc_scan_args(char *argv[], char **input_file, char **output_file,
 
     *input_file = *output_file = NULL;
 
-    for (i = 0; (a = argv[i]); i++) {
+    for (i = 1; (a = argv[i]); i++) {
         if (!strcmp(a, "-")) {
             if (*input_file) return EXIT_DISTCC_FAILED;
             *input_file = a;
@@ -304,9 +333,9 @@ int dcc_scan_args(char *argv[], char **input_file, char **output_file,
                     to distribute it even if we could. */
                 rs_trace("%s implies -E (maybe) and must be local", a);
                 return EXIT_DISTCC_FAILED;
-            } else if (dcc_is_literal_option(a)) {
-                /* A frontend argument is not a driver option (e.g. -xop
-                 * is a target feature, not the driver's -x language). */
+            } else if (dcc_is_literal_option(a) || has_separate_operand(a)) {
+                /* Skip separate option operands so headers/sources after
+                 * -include/-I/etc. are not mistaken for positional inputs. */
                 if (!argv[++i]) return EXIT_DISTCC_FAILED;
             } else if (!strcmp(a, "-march=native")) {
                 if (allow_native) continue;
@@ -397,6 +426,11 @@ int dcc_scan_args(char *argv[], char **input_file, char **output_file,
                     return EXIT_DISTCC_FAILED;
                 }
                 *output_file = a;
+            } else if (is_header_input(a)) {
+                rs_log_info("header input \"%s\"; running locally", a);
+                return EXIT_DISTCC_FAILED;
+            } else {
+                extra_positional = 1;
             }
         }
     }
@@ -411,7 +445,7 @@ int dcc_scan_args(char *argv[], char **input_file, char **output_file,
         return EXIT_LOCAL_CPP;
     /* With -E -MD, -o names the dependency file unless -MF is explicit.
      * -H reports header paths on stderr, including the worker's mount point. */
-    if (seen_opt_e && ((seen_md && !seen_mf) || trace_headers))
+    if (seen_opt_e && ((seen_md && !seen_mf) || trace_headers || extra_positional))
         return EXIT_LOCAL_CPP;
 
     if (!seen_opt_c && !seen_opt_s && !seen_opt_e) {
