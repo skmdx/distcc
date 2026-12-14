@@ -381,16 +381,19 @@ static struct rust_routes rust_routes(const struct peer *p, const struct client 
 static enum decision answer_cgu_capacity(const struct broker_schedule *broker, const struct client *client, double now,
                                          struct reply *reply)
 {
+    int checked = 0;
     for (int i = 0; i < broker->count; ++i) {
         struct rust_routes routes = rust_routes(&broker->peers[i], client, now);
         if (routes.pending) return HOLD_JOB;
         reply->native_peers += routes.native;
         reply->slots += routes.cgu;
         const struct peer *p = &broker->peers[i];
-        if (p->host->tcp_jobs && p->host->stats_port && p->valid_until <= now)
+        if (!p->host->tcp_jobs || !p->host->stats_port || p->valid_until > now)
+            ++checked;
+        else
             reply->status = EXIT_CONNECT_FAILED;
     }
-    if (reply->native_peers || reply->slots) reply->status = 0;
+    if (reply->native_peers || reply->slots || checked) reply->status = 0;
     return ANSWER;
 }
 
@@ -528,7 +531,7 @@ static struct peer_view project_peer(const struct peer *p, const struct occupanc
 static enum decision place_job(struct broker_schedule *broker, struct client *client, double now, struct dispatch_batch *batch,
                                struct reply *reply, struct placement *choice)
 {
-    int i, available = 0, ready_hosts = 0, abi_mismatches = 0, pending_cgu_probe = 0;
+    int i, available = 0, ready_hosts = 0, abi_mismatches = 0, offline_peers = 0, pending_cgu_probe = 0;
     struct selection {
         int peer, probe, wait, idle, enqueue, direct;
         double score, fill, marginal_factor;
@@ -574,7 +577,10 @@ static enum decision place_job(struct broker_schedule *broker, struct client *cl
             struct rust_routes routes = rust_routes(p, client, now);
             if (!(client->hint.kind == DCC_WORK_RUST ? routes.native : routes.cgu)) {
                 pending_cgu_probe |= routes.pending;
-                if (!p->host->tcp_jobs || !p->host->stats_port || p->valid_until > now) ++abi_mismatches;
+                if (!p->host->tcp_jobs || !p->host->stats_port || p->valid_until > now)
+                    ++abi_mismatches;
+                else if (!routes.pending)
+                    ++offline_peers;
                 continue;
             }
         }
@@ -762,7 +768,8 @@ static enum decision place_job(struct broker_schedule *broker, struct client *cl
                            p->host->n_slots, p->metrics.cpus, p->metrics.jobs,
                            p->retry_at > now ? p->retry_at - now : 0);
         }
-        reply->status = abi_mismatches == broker->count && broker->count ? EXIT_LOCAL_COMPILE : EXIT_CONNECT_FAILED;
+        reply->status = abi_mismatches > 0 && abi_mismatches + offline_peers == broker->count
+                            ? EXIT_LOCAL_COMPILE : EXIT_CONNECT_FAILED;
         return ANSWER;
     } else if (best.peer >= 0 && best.wait && !best.enqueue) {
         rs_trace("waiting for host=%s cost=%.3f score=%.3f finish=%.6f ready=%d ready_finish=%.6f "

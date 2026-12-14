@@ -1362,8 +1362,11 @@ int distributed(Invocation &inv, char **original, const Words &args, const State
         return EXIT_DISTCC_FAILED;
     if (transport == EXIT_LOCAL_COMPILE)
         return refused(Local("no worker with the required Rust host ABI"));
-    if (transport)
+    if (transport) {
+        if (env("DISTCC_FALLBACK") != "0")
+            throw Local("Rust transport failed (" + std::to_string(transport) + ")");
         throw std::runtime_error("Rust transport failed (" + std::to_string(transport) + ")");
+    }
     int status = WIFEXITED(result.status) ? WEXITSTATUS(result.status) : 128 + WTERMSIG(result.status);
     if (status == EXIT_LOCAL_COMPILE)
         return job.metadata_published ? EXIT_DISTCC_FAILED

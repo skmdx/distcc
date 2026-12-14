@@ -876,6 +876,18 @@ extern "C" { fn step(x: u64) -> u64; }
         self.assertGreater(self.completed_jobs()[0], before[0])
         self.assertEqual(self.completed_jobs()[1], before[1])
         subprocess.run([program],check=True)
+        # An offline peer alongside ABI-incompatible online peers must still
+        # trigger immediate EXIT_LOCAL_COMPILE fallback rather than timing out.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind(('127.0.0.1', 0))
+            closed_port = probe.getsockname()[1]
+        dead = f'127.0.0.1:{closed_port}/1,tcp,stats={closed_port},speed=0.1'
+        self.start_broker(a + ' ' + dead, name='insufficient-with-offline')
+        fallback_offline = self.rust(*args, env=dict(self.env, DISTCC_RECONNECT_TIMEOUT='3'))
+        self.assertEqual(fallback_offline.returncode, 0, fallback_offline.stderr)
+        self.assertIn('no worker with the required Rust host ABI', fallback_offline.stderr)
+        self.assertIn('distcc-rust-cgu: completed ', fallback_offline.stderr)
+        subprocess.run([program],check=True)
 
     def test_same_triple_mixed_compilers_route_whole_crates_and_cgus(self):
         deploy = runpy.run_path(str(SOURCE/'packaging/gentoo/deploy.py'))
