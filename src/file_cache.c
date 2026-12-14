@@ -79,6 +79,29 @@ static int private_directory(int parent, const char *name)
     return open_private_directory(parent, name);
 }
 
+static unsigned long cache_owner_uid(void)
+{
+    unsigned long uid = (unsigned long)geteuid();
+    int fd = open("/proc/self/uid_map", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return uid;
+    char buf[512];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return uid;
+    buf[n] = '\0';
+    for (char *line = buf; *line; ) {
+        unsigned long inside, outside, length;
+        if (sscanf(line, "%lu %lu %lu", &inside, &outside, &length) == 3 &&
+            uid >= inside && uid - inside < length) {
+            return outside + (uid - inside);
+        }
+        char *nl = strchr(line, '\n');
+        if (!nl) break;
+        line = nl + 1;
+    }
+    return uid;
+}
+
 static int cache_root(const char *tmp)
 {
     const char *setting = getenv("DISTCCD_FILE_CACHE");
@@ -87,7 +110,7 @@ static int cache_root(const char *tmp)
     if (setting && !*setting) return -1;
     if (!setting) {
         if (!tmp ||
-            asprintf(&path, "%s/distcc-cache-%lu", tmp, (unsigned long)geteuid()) < 0)
+            asprintf(&path, "%s/distcc-cache-%lu", tmp, cache_owner_uid()) < 0)
             return -1;
         setting = path;
     }

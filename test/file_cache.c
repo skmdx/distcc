@@ -8,6 +8,7 @@ static ssize_t test_pread(int, void *, size_t, off_t);
 #undef pread
 #include "../src/remote_job.c"
 #include <assert.h>
+#include <sched.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <signal.h>
@@ -175,6 +176,46 @@ int main(int argc, char **argv)
     assert(bounded && bounded->max_bytes == 16 * 1024 * 1024);
     dcc_file_cache_close(bounded);
     assert(!unsetenv("DISTCCD_CACHE_MB"));
+#ifdef __linux__
+    /* Verify unshare(CLONE_NEWUSER) maps to host UID cache dir, not distcc-cache-0. */
+    assert(!unsetenv("DISTCCD_FILE_CACHE"));
+    uid_t host_uid = geteuid();
+    if (host_uid != 0) {
+        struct dcc_record_cache *host_cache = dcc_file_cache_open(".");
+        assert(host_cache != NULL);
+        struct stat host_st;
+        assert(!fstat(host_cache->root, &host_st));
+        dcc_file_cache_close(host_cache);
+        char expected_dir[64];
+        snprintf(expected_dir, sizeof(expected_dir), "distcc-cache-%lu", (unsigned long)host_uid);
+        struct stat dir_st;
+        assert(!stat(expected_dir, &dir_st));
+        assert(dir_st.st_dev == host_st.st_dev && dir_st.st_ino == host_st.st_ino);
+        pid_t ns_child = fork();
+        assert(ns_child >= 0);
+        if (!ns_child) {
+            if (!unshare(CLONE_NEWUSER)) {
+                int fd = open("/proc/self/setgroups", O_WRONLY | O_CLOEXEC);
+                if (fd >= 0) { ssize_t r = write(fd, "deny", 4); (void)r; close(fd); }
+                char map[64];
+                int len = snprintf(map, sizeof(map), "0 %lu 1\n", (unsigned long)host_uid);
+                fd = open("/proc/self/uid_map", O_WRONLY | O_CLOEXEC);
+                assert(fd >= 0 && write(fd, map, (size_t)len) == len);
+                close(fd);
+                assert(geteuid() == 0);
+                struct dcc_record_cache *ns_cache = dcc_file_cache_open(".");
+                assert(ns_cache != NULL);
+                struct stat ns_st;
+                assert(!fstat(ns_cache->root, &ns_st));
+                assert(ns_st.st_dev == host_st.st_dev && ns_st.st_ino == host_st.st_ino);
+                dcc_file_cache_close(ns_cache);
+            }
+            _exit(0);
+        }
+        assert(waitpid(ns_child, &status, 0) == ns_child && WIFEXITED(status) && !WEXITSTATUS(status));
+        assert(access("distcc-cache-0", F_OK) != 0 && errno == ENOENT);
+    }
+#endif
     puts("file cache: large idle input, active pins and aggregate eviction passed");
     return 0;
 }

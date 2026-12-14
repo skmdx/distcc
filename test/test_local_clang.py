@@ -1401,6 +1401,37 @@ ssize_t write(int fd, const void *data, size_t len) {
         self.assertFalse(base.exists())
         self.assert_pch_links()
 
+    def test_auto_pch_shared_root_quota_and_obs_eviction(self):
+        capacity = self.peer(stats_response(cpus=4, jobs=4, cores=4))
+        host = self.host(0, f',tcp,stats={capacity.port}')
+        self.start_local(host)
+        self.compiler = shutil.which('clang++')
+        if not self.compiler:
+            self.skipTest('clang++ unavailable')
+        self.cache = self.work / 'pch'
+        self.cache.mkdir(mode=0o700)
+        sibling = self.cache / '0123456789abcdef'
+        sibling.mkdir(mode=0o700)
+        old_time = time.time() - 120
+        stale_obs_1 = sibling / 'b_deadbeef00000001.obs'
+        stale_obs_2 = sibling / 'd_deadbeef00000002_none.obs'
+        stale_lock = sibling / 'b_orphan00000003.lock'
+        for path in (stale_obs_1, stale_obs_2):
+            path.write_bytes(b'X' * (768 * 1024))
+            os.utime(path, (old_time, old_time))
+        stale_lock.write_bytes(b'')
+        os.utime(stale_lock, (old_time, old_time))
+        (self.work / 'common.h').write_text('#pragma once\nstruct common_0 { int value; };\n')
+        self.env.update(DISTCC_HOSTS=host, DISTCC_PCH_DIR=str(self.cache),
+                        DISTCC_PCH_CACHE_MB='1', DISTCC_PCH_VERBOSE='1', DISTCC_PCH_MIN_MS='0')
+        # A single compile only updates .obs (no PCH build), yet must enforce
+        # the shared root budget across sibling buckets and evict stale .obs/.lock.
+        self.compile_pch_case('obs_only', 'tu0', ['common'])
+        total_bytes = sum(p.stat().st_blocks * 512 for p in self.cache.rglob('*') if p.is_file())
+        self.assertLessEqual(total_bytes, 1 << 20)
+        self.assertFalse(stale_obs_1.exists() and stale_obs_2.exists())
+        self.assertFalse(stale_lock.exists())
+
     def test_auto_pch_soundness_and_visibility(self):
         capacity = self.peer(stats_response(cpus=4, jobs=4, cores=4))
         host = self.host(0, f',tcp,stats={capacity.port}')

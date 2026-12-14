@@ -586,6 +586,7 @@ public:
     ~CacheLock() { if (fd >= 0) close(fd); }
 
     void swap(CacheLock &other) { std::swap(fd, other.fd); }
+    void touch() { if (fd >= 0) (void)futimens(fd, nullptr); }
 
     bool acquire(const std::string &path, int operation, int flags = O_RDONLY) {
         CacheLock next;
@@ -735,74 +736,124 @@ inline std::string parent_file_of(llvm::StringRef stem) {
     return pos == llvm::StringRef::npos ? std::string() : stem.drop_front(pos + 1).str() + ".pch";
 }
 
-inline void prune_cache_lru(const std::string &dir) {
+inline void prune_cache_lru(const std::string &root) {
     CacheLock quota;
-    if (!quota.acquire(dir + "/.quota.lock", LOCK_EX | LOCK_NB, O_RDWR | O_CREAT)) return;
-    DIR *d = opendir(dir.c_str());
-    if (!d) return;
-    auto close_dir = llvm::scope_exit([&] { closedir(d); });
+    if (!quota.acquire(root + "/.quota.lock", LOCK_EX | LOCK_NB, O_RDWR | O_CREAT)) return;
+    quota.touch();
 
     struct Item {
-        std::string path, meta, parent;
+        std::string path, meta, parent, lock;
         uint64_t bytes = 0;
         int64_t age = 0;
         size_t children = 0;
         bool superseded = false;
+        bool is_pch = false;
     };
+    struct MetaEntry { std::string bucket, path; uint64_t bytes; };
+    struct LockEntry { std::string bucket, stem, path; int64_t mtime_ns; };
     std::unordered_map<std::string, Item> files;
-    std::vector<std::pair<std::string, uint64_t>> metas;
+    std::vector<Item> loose;
+    std::vector<MetaEntry> metas;
     std::unordered_map<std::string, std::vector<std::string>> sidecars;
+    std::vector<LockEntry> standalone_locks;
     uint64_t total = 0;
-    for (;;) {
-        errno = 0;
-        struct dirent *de = readdir(d);
-        if (!de) {
-            if (errno) return;
-            break;
+
+    std::vector<std::string> buckets = {root};
+    if (DIR *rd = opendir(root.c_str())) {
+        auto close_rd = llvm::scope_exit([&] { closedir(rd); });
+        for (;;) {
+            errno = 0;
+            struct dirent *de = readdir(rd);
+            if (!de) { if (errno) return; break; }
+            llvm::StringRef name(de->d_name);
+            if (name == "." || name == "..") continue;
+            std::string sub = root + "/" + name.str();
+            struct stat st;
+            if (!lstat(sub.c_str(), &st) && S_ISDIR(st.st_mode))
+                buckets.push_back(std::move(sub));
         }
-        llvm::StringRef name(de->d_name);
-        if (name.contains(".tmp.")) continue;
-        if (name.ends_with(".lock") || name.ends_with(".obs") || name.ends_with(".fail")) {
-            auto parent = parent_file_of(llvm::sys::path::stem(name));
-            if (!parent.empty()) sidecars[parent].push_back(dir + "/" + name.str());
-            continue;
-        }
-        if (!(name.ends_with(".pch") || name.ends_with(".meta"))) continue;
-        std::string path = dir + "/" + name.str();
-        struct stat st;
-        if (lstat(path.c_str(), &st)) {
-            if (errno == ENOENT) continue;
-            return;
-        }
-        if (!S_ISREG(st.st_mode)) continue;
-        uint64_t bytes = uint64_t(st.st_blocks) * 512;
-        total += bytes;
-        if (name.ends_with(".meta")) {
-            metas.emplace_back(std::move(path), bytes);
-        } else {
-            auto &item = files[name.str()];
-            item.path = std::move(path);
-            item.parent = parent_file_of(llvm::sys::path::stem(name).rsplit('.').first);
-            item.bytes = bytes;
-            item.age = int64_t(st.st_atim.tv_sec) * 1000000000LL + st.st_atim.tv_nsec;
+    } else {
+        return;
+    }
+
+    for (const std::string &dir : buckets) {
+        DIR *d = opendir(dir.c_str());
+        if (!d) continue;
+        auto close_dir = llvm::scope_exit([&] { closedir(d); });
+        for (;;) {
+            errno = 0;
+            struct dirent *de = readdir(d);
+            if (!de) { if (errno) return; break; }
+            llvm::StringRef name(de->d_name);
+            if (name.contains(".tmp.")) continue;
+            bool is_lock = name.ends_with(".lock");
+            bool is_obs = name.ends_with(".obs");
+            bool is_fail = name.ends_with(".fail");
+            bool is_pch = name.ends_with(".pch");
+            bool is_meta = name.ends_with(".meta");
+            if (!(is_lock || is_obs || is_fail || is_pch || is_meta)) continue;
+            if (is_lock && name == ".quota.lock") continue;
+            std::string path = dir + "/" + name.str();
+            struct stat st;
+            if (lstat(path.c_str(), &st)) {
+                if (errno == ENOENT) continue;
+                return;
+            }
+            if (!S_ISREG(st.st_mode)) continue;
+            uint64_t bytes = uint64_t(st.st_blocks) * 512;
+            int64_t atime_ns = int64_t(st.st_atim.tv_sec) * 1000000000LL + st.st_atim.tv_nsec;
+            int64_t mtime_ns = int64_t(st.st_mtim.tv_sec) * 1000000000LL + st.st_mtim.tv_nsec;
+            if (is_lock || is_obs || is_fail) {
+                llvm::StringRef stem = llvm::sys::path::stem(name);
+                auto parent = parent_file_of(stem);
+                if (!parent.empty()) sidecars[dir + "/" + parent].push_back(path);
+                if (is_lock) {
+                    if (parent.empty())
+                        standalone_locks.push_back({dir, stem.str(), std::move(path), mtime_ns});
+                    continue;
+                }
+                total += bytes;
+                Item item;
+                item.path = std::move(path);
+                item.lock = dir + "/" + stem.str() + ".lock";
+                item.bytes = bytes;
+                item.age = std::max(atime_ns, mtime_ns);
+                item.is_pch = false;
+                loose.push_back(std::move(item));
+                continue;
+            }
+            total += bytes;
+            if (is_meta) {
+                metas.push_back({dir, std::move(path), bytes});
+            } else {
+                auto &item = files[path];
+                item.path = path;
+                auto parent = parent_file_of(llvm::sys::path::stem(name).rsplit('.').first);
+                item.parent = parent.empty() ? std::string() : (dir + "/" + parent);
+                item.bytes = bytes;
+                item.age = atime_ns;
+                item.is_pch = true;
+            }
         }
     }
-    for (const auto &[path, bytes] : metas) {
+    for (const auto &me : metas) {
         MetaData m;
-        if (load_meta(path, m)) {
-            auto it = files.find(m.pch_file);
+        if (load_meta(me.path, m)) {
+            auto it = files.find(me.bucket + "/" + m.pch_file);
             if (it != files.end()) {
-                it->second.meta = path;
-                it->second.bytes += bytes;
-                it->second.parent = llvm::sys::path::filename(m.parent_pch).str();
+                it->second.meta = me.path;
+                it->second.bytes += me.bytes;
+                it->second.parent = m.parent_pch.empty()
+                    ? std::string()
+                    : (me.bucket + "/" + llvm::sys::path::filename(m.parent_pch).str());
                 continue;
             }
         }
-        if (!unlink(path.c_str())) total -= bytes;
+        if (!unlink(me.path.c_str())) total -= me.bytes;
     }
     // Both chained tiers import the base directly. A child of a retired base
     // cannot be selected again, even if it still owns its stem's metadata.
-    for (auto &[name, item] : files) {
+    for (auto &[key, item] : files) {
         auto parent = files.find(item.parent);
         item.superseded = item.meta.empty() || (!item.parent.empty() &&
                           (parent == files.end() || parent->second.meta.empty()));
@@ -813,28 +864,65 @@ inline void prune_cache_lru(const std::string &dir) {
         return a->age > b->age;
     };
     std::priority_queue<Item *, std::vector<Item *>, decltype(later)> ready(later);
-    for (auto &[name, item] : files)
+    for (auto &[key, item] : files)
         if (!item.children) ready.push(&item);
-    uint64_t budget = cache_budget_bytes(dir);
+    for (auto &item : loose)
+        ready.push(&item);
+    uint64_t budget = cache_budget_bytes(root);
     uint64_t target = total > budget ? budget - budget / 8 : budget;
     while (!ready.empty()) {
         Item &item = *ready.top();
         ready.pop();
         if (!item.superseded && total <= target) break;
-        CacheLock exclusive;
-        if (!exclusive.acquire(item.path, LOCK_EX | LOCK_NB)) continue;
-        if (!item.meta.empty() && unlink(item.meta.c_str())) continue;
-        if (unlink(item.path.c_str())) continue;
-        total -= item.bytes;
-        auto parent = files.find(item.parent);
-        if (parent != files.end() && !--parent->second.children) ready.push(&parent->second);
+        if (item.is_pch) {
+            CacheLock exclusive;
+            if (!exclusive.acquire(item.path, LOCK_EX | LOCK_NB)) continue;
+            if (!item.meta.empty() && unlink(item.meta.c_str())) continue;
+            if (unlink(item.path.c_str())) continue;
+            total -= item.bytes;
+            auto parent = files.find(item.parent);
+            if (parent != files.end() && !--parent->second.children) ready.push(&parent->second);
+        } else {
+            CacheLock writer;
+            if (!writer.acquire(item.lock, LOCK_EX | LOCK_NB, O_RDWR) && errno != ENOENT)
+                continue;
+            if (unlink(item.path.c_str())) continue;
+            total -= item.bytes;
+        }
     }
     // A session can still build or update observations for this stem while
     // it pins the base. Only retire its lock inode once the base is gone.
     for (const auto &[parent, paths] : sidecars) {
-        if (access((dir + "/" + parent).c_str(), F_OK) && errno == ENOENT)
+        if (access(parent.c_str(), F_OK) && errno == ENOENT)
             for (const auto &path : paths) unlink(path.c_str());
     }
+    // Retire stale standalone .lock files once no .meta/.obs/.fail remain.
+    struct timespec now;
+    if (!standalone_locks.empty() && !clock_gettime(CLOCK_REALTIME_COARSE, &now)) {
+        int64_t cutoff_ns = (int64_t(now.tv_sec) - 60) * 1000000000LL;
+        for (const auto &lk : standalone_locks) {
+            if (lk.mtime_ns > cutoff_ns) continue;
+            CacheLock writer;
+            if (!writer.acquire(lk.path, LOCK_EX | LOCK_NB, O_RDWR)) continue;
+            std::string base = lk.bucket + "/" + lk.stem;
+            if (access((base + ".meta").c_str(), F_OK) && errno == ENOENT &&
+                access((base + ".obs").c_str(), F_OK) && errno == ENOENT &&
+                access((base + ".fail").c_str(), F_OK) && errno == ENOENT) {
+                unlink(lk.path.c_str());
+            }
+        }
+    }
+}
+
+inline void maybe_prune_cache_lru(const std::string &root) {
+    struct stat st;
+    struct timespec now;
+    bool due = stat((root + "/.quota.lock").c_str(), &st) != 0;
+    if (!due && !clock_gettime(CLOCK_REALTIME_COARSE, &now))
+        due = (now.tv_sec - st.st_mtim.tv_sec) >= 5;
+    if (!due && cache_budget_bytes(root) <= (16ULL << 20))
+        due = true;
+    if (due) prune_cache_lru(root);
 }
 
 // Classify leading forced -include files (e.g. gcc_hidden.h).
@@ -1915,7 +2003,7 @@ public:
 class Session {
     clang::CompilerInstance &compiler;
     llvm::ArrayRef<const char *> cc1_args;
-    std::string cwd, cache_dir, main_file, base_key, sub_key, dir_key, sub_obs_stem, dir_obs_stem;
+    std::string cwd, cache_root, cache_dir, main_file, base_key, sub_key, dir_key, sub_obs_stem, dir_obs_stem;
     RemoteBridge *remote = nullptr;
     llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> vfs;
 
@@ -1966,7 +2054,8 @@ class Session {
         return nullptr;
     }
 
-    std::string resolve_cache_dir(llvm::StringRef explicit_root, llvm::StringRef client_id) {
+    std::string resolve_cache_dir(llvm::StringRef explicit_root, llvm::StringRef client_id,
+                                  std::string &quota_root_out) {
         std::string root;
         if (!explicit_root.empty())
             root = explicit_root.str() + "/distcc-pch-" + std::to_string((unsigned long)geteuid());
@@ -1978,13 +2067,15 @@ class Session {
                    std::to_string((unsigned long)geteuid());
         }
         if (!ensure_private_dir(root)) return {};
+        if (cache_budget_bytes(root) == 0) return {};
+        quota_root_out = root;
         if (!client_id.empty()) {
             char hex[17];
             snprintf(hex, sizeof(hex), "%016llx", (unsigned long long)hash_str(client_id));
             root += '/'; root += hex;
             if (!ensure_private_dir(root)) return {};
         }
-        return cache_budget_bytes(root) > 0 ? root : std::string();
+        return root;
     }
 
     bool stat_file(const std::string &path, FileId &id, uint64_t &size, int64_t &mtime_ns) {
@@ -2453,7 +2544,7 @@ class Session {
         {
             // Pruning takes the exclusive side for its entire directory snapshot and eviction.
             CacheLock publication;
-            if (!publication.acquire(cache_dir + "/.quota.lock", LOCK_SH, O_RDWR | O_CREAT) ||
+            if (!publication.acquire(cache_root + "/.quota.lock", LOCK_SH, O_RDWR | O_CREAT) ||
                 renameat2(AT_FDCWD, tmp_pch.c_str(), AT_FDCWD, pch_path.c_str(), RENAME_NOREPLACE))
                 return false;
             cleanup_tmp.release();
@@ -2463,7 +2554,7 @@ class Session {
             }
         }
         unlink(fail_path.c_str());
-        prune_cache_lru(cache_dir);
+        prune_cache_lru(cache_root);
         if (verbose())
             llvm::errs() << "distcc pch: built stem=" << stem << " roots=" << m.root_paths.size()
                          << " files=" << m.files.size() << " size=" << (m.pch_size >> 20) << "MiB"
@@ -2529,45 +2620,53 @@ class Session {
     void update_obs(const std::string &stem, bool distinct_dirs, const std::string &missed_generation,
                     const std::vector<ObsHeader> &headers) {
         if (headers.empty()) return;
-        CacheLock writer;
-        if (!writer.acquire(cache_dir + "/" + stem + ".lock", LOCK_EX | LOCK_NB, O_RDWR | O_CREAT)) return;
-        bool bump_miss = !missed_generation.empty();
-        if (bump_miss) {
-            MetaData current;
-            if (!load_meta(cache_dir + "/" + stem + ".meta", current) || current.pch_file != missed_generation)
-                return;
-        }
-        std::string obs_path = cache_dir + "/" + stem + ".obs";
-        ObsData obs;
-        (void)load_obs(obs_path, obs);
-        if (bump_miss) ++obs.miss_count;
-        // Avoid letting tiny stub TUs shrink a heavy group's observation intersection.
-        auto sample_us = [](const std::vector<ObsHeader> &hs) {
-            uint64_t sum = 0;
-            for (const auto &h : hs) sum += h.self_us;
-            return sum;
-        };
-        uint64_t my_us = sample_us(headers);
-        if (distinct_dirs && !obs.samples.empty()) {
-            uint64_t ref_us = sample_us(obs.samples.front().headers);
-            if (ref_us >= 500000ULL && my_us < ref_us / 4) return;
-            // If early stubs seeded obs before a base PCH exists, replace them when a heavy TU arrives.
-            if (!bump_miss && my_us >= 1000000ULL && my_us >= ref_us * 4 &&
-                access((cache_dir + "/" + stem + ".meta").c_str(), F_OK) != 0) {
-                obs.samples.erase(std::remove_if(obs.samples.begin(), obs.samples.end(),
-                    [&](const ObsSample &s) { return sample_us(s.headers) < my_us / 4; }),
-                    obs.samples.end());
+        bool wrote = false;
+        {
+            CacheLock writer;
+            if (!writer.acquire(cache_dir + "/" + stem + ".lock", LOCK_EX | LOCK_NB, O_RDWR | O_CREAT)) return;
+            bool bump_miss = !missed_generation.empty();
+            if (bump_miss) {
+                MetaData current;
+                if (!load_meta(cache_dir + "/" + stem + ".meta", current) || current.pch_file != missed_generation)
+                    return;
+            }
+            std::string obs_path = cache_dir + "/" + stem + ".obs";
+            ObsData obs;
+            (void)load_obs(obs_path, obs);
+            if (bump_miss) ++obs.miss_count;
+            // Avoid letting tiny stub TUs shrink a heavy group's observation intersection.
+            auto sample_us = [](const std::vector<ObsHeader> &hs) {
+                uint64_t sum = 0;
+                for (const auto &h : hs) sum += h.self_us;
+                return sum;
+            };
+            uint64_t my_us = sample_us(headers);
+            if (distinct_dirs && !obs.samples.empty()) {
+                uint64_t ref_us = sample_us(obs.samples.front().headers);
+                if (ref_us >= 500000ULL && my_us < ref_us / 4) return;
+                // If early stubs seeded obs before a base PCH exists, replace them when a heavy TU arrives.
+                if (!bump_miss && my_us >= 1000000ULL && my_us >= ref_us * 4 &&
+                    access((cache_dir + "/" + stem + ".meta").c_str(), F_OK) != 0) {
+                    obs.samples.erase(std::remove_if(obs.samples.begin(), obs.samples.end(),
+                        [&](const ObsSample &s) { return sample_us(s.headers) < my_us / 4; }),
+                        obs.samples.end());
+                }
+            }
+            bool duplicate = false;
+            for (const auto &s : obs.samples) {
+                if (s.file_hash == src_file_hash || (distinct_dirs && !bump_miss && s.dir_hash == src_dir_hash)) {
+                    if (bump_miss) wrote = write_atomic(obs_path, serialize_obs(obs));
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (!duplicate) {
+                if (obs.samples.size() < kMaxObsSamples)
+                    obs.samples.push_back({src_dir_hash, src_file_hash, headers});
+                wrote = write_atomic(obs_path, serialize_obs(obs));
             }
         }
-        for (const auto &s : obs.samples) {
-            if (s.file_hash == src_file_hash || (distinct_dirs && !bump_miss && s.dir_hash == src_dir_hash)) {
-                if (bump_miss) (void)write_atomic(obs_path, serialize_obs(obs));
-                return;
-            }
-        }
-        if (obs.samples.size() < kMaxObsSamples)
-            obs.samples.push_back({src_dir_hash, src_file_hash, headers});
-        (void)write_atomic(obs_path, serialize_obs(obs));
+        if (wrote) maybe_prune_cache_lru(cache_root);
     }
 
     void attach_pch(const MetaData &m) {
@@ -2593,7 +2692,7 @@ public:
             if (verbose()) llvm::errs() << "distcc pch: skip " << why << "\n";
             return;
         }
-        cache_dir = resolve_cache_dir(explicit_cache_root, client_id);
+        cache_dir = resolve_cache_dir(explicit_cache_root, client_id, cache_root);
         if (cache_dir.empty()) return;
         main_file = normalize_path(cwd, compiler.getInvocation().getFrontendOpts().Inputs[0].getFile());
         std::string cwd_norm = normalize_path(cwd, ".");
