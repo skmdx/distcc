@@ -299,6 +299,13 @@ int dcc_scan_args(char *argv[], char **input_file, char **output_file,
         } else if (a[0] == '-') {
             if (!strcmp(a, "-E")) {
                 seen_opt_e = 1;
+            } else if (!strcmp(a, "-v") || !strcmp(a, "--verbose") ||
+                       !strcmp(a, "-###")) {
+                /* Driver inspection flags print host search paths and commands
+                 * (e.g. CMake ABI discovery); remote execution leaks worker
+                 * staging roots into stderr. */
+                rs_trace("%s inspects driver paths/commands; must be local", a);
+                return EXIT_DISTCC_FAILED;
             } else if (!strcmp(a, "-H")) {
                 trace_headers = 1;
             } else if (!strcmp(a, "-MD") || !strcmp(a, "-MMD")) {

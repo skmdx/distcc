@@ -1732,6 +1732,20 @@ class GccFrontendTest(BrokerTestCase):
                 self.assertNotIn('pooled TCP job completed', result.stderr)
                 self.assertGreater((self.work/output).stat().st_size, 0)
         self.assertIn('#pragma GCC pch_preprocess', (self.work/'pch.ii').read_text())
+        for args, output in (
+            (['g++', '-v', '-c', 'cmake_pch.hxx.cxx'], 'abi.o'),
+            (['gcc', '--verbose', '-c', 'hello.c'], 'verbose.o'),
+            (['gcc', '-###', '-c', 'hello.c'], 'dryrun.o'),
+        ):
+            with self.subTest(driver_inspect=args):
+                result = subprocess.run([self.build/'distcc', *args, '-o', output], cwd=self.work,
+                                        env=dict(self.env, LC_ALL='C'), capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn('pooled TCP job completed', result.stderr)
+                self.assertNotIn('distcc-tcp-', result.stderr)
+                if '-v' in args or '--verbose' in args:
+                    self.assertIn('#include <...> search starts here:', result.stderr)
+                    self.assertGreater((self.work/output).stat().st_size, 0)
 
     def start_foreign_gcc(self, driver, frontend, pch):
         # GCC writes the frontend binary's executable_checksum at offset eight.
