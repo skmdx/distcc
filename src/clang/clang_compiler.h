@@ -6,6 +6,7 @@
 #include <clang/Frontend/CompilerInstance.h>
 #include <clang/Frontend/TextDiagnosticBuffer.h>
 #include <llvm/Support/BuryPointer.h>
+#include <llvm/Support/VirtualFileSystem.h>
 #include <memory>
 
 // The driver normally requests DisableFree because the process exits after
@@ -31,6 +32,8 @@ inline bool dcc_parse_compiler_invocation(clang::CompilerInstance &compiler,
     clang::DiagnosticsEngine diagnostics(clang::DiagnosticIDs::create(), options, &buffer, false);
     bool parsed = clang::CompilerInvocation::CreateFromArgs(
         compiler.getInvocation(), args, diagnostics, argv0);
+    if (!compiler.hasVirtualFileSystem())
+        compiler.createVirtualFileSystem(llvm::vfs::getRealFileSystem(), &buffer);
     compiler.createDiagnostics();
     buffer.FlushDiagnostics(compiler.getDiagnostics());
     return parsed && !compiler.getDiagnostics().hasErrorOccurred();

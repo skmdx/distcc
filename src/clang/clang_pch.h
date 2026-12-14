@@ -2129,6 +2129,7 @@ class Session {
             const auto &lo = inv.getLangOpts();
             feed("vis-val:" + std::to_string((int)lo.getValueVisibilityMode()));
             feed("vis-typ:" + std::to_string((int)lo.getTypeVisibilityMode()));
+            if (!lo.RandstructSeed.empty()) feed("randstruct:" + lo.RandstructSeed);
             for (const auto &fv : forced_vers) {
                 feed("fi:" + fv.path);
                 feed(std::to_string(fv.size) + ":" + std::to_string(fv.mtime_ns));
@@ -2224,6 +2225,7 @@ class Session {
 
         uint64_t t0 = now_us();
         clang::CompilerInstance v_ci(v_inv, std::make_shared<clang::PCHContainerOperations>());
+        v_ci.setVirtualFileSystem(vfs);
         v_ci.createDiagnostics(&silent_diag, false);
         v_ci.setFileManager(new clang::FileManager(v_inv->getFileSystemOpts(), vfs));
         v_ci.createSourceManager();
@@ -2393,6 +2395,7 @@ class Session {
 
         uint64_t t0 = now_us();
         clang::CompilerInstance pch_ci(pch_inv, std::make_shared<clang::PCHContainerOperations>());
+        pch_ci.setVirtualFileSystem(vfs);
         pch_ci.createDiagnostics(&silent_diag, false);
         pch_ci.setFileManager(new clang::FileManager(pch_inv->getFileSystemOpts(), vfs));
         pch_ci.createSourceManager();

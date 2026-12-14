@@ -177,16 +177,32 @@ extern "C" int dcc_clang_frontend(char **argv, char ***cc1, char ***roots, int j
     *cc1 = *roots = nullptr;
     llvm::IntrusiveRefCntPtr<PlanFiles> files(new PlanFiles(journal, templated));
     FrontendPlan plan(argv, true, files, !templated);
-    files->finish();
-    if (files->dynamic_path || !plan.compiler) return -1;
+    if (!plan.compiler) { files->finish(); return -1; }
     auto &invocation = *plan.compiler;
     const auto &inputs = invocation.getFrontendOpts().Inputs;
-    if (inputs.size() != 1 || !inputs[0].isFile()) return -1;
+    if (inputs.size() != 1 || !inputs[0].isFile()) { files->finish(); return -1; }
     std::unique_ptr<char, decltype(&free)> credentials(dcc_frontend_identity(), free);
-    if (!credentials) return -1;
+    if (!credentials) { files->finish(); return -1; }
     std::string identity(credentials.get());
     std::vector<std::string> result{plan.executable(), inputs[0].getFile().str(), identity}, directories;
-    for (auto arg : plan.cc1) result.emplace_back(arg);
+    // Clang reads -frandomize-layout-seed-file from the physical filesystem
+    // during CreateFromArgs, outside the frontend VFS. Expand it to the literal
+    // seed value on the client and record the seed file in the plan journal.
+    const auto &seed = invocation.getLangOpts().RandstructSeed;
+    for (size_t i = 0; i < plan.cc1.size(); ++i) {
+        llvm::StringRef arg(plan.cc1[i]);
+        if (!seed.empty() && arg.starts_with("-frandomize-layout-seed-file=")) {
+            (void)files->openFileForRead(arg.drop_front(sizeof("-frandomize-layout-seed-file=") - 1));
+            result.emplace_back("-frandomize-layout-seed=" + seed);
+        } else if (!seed.empty() && arg == "-frandomize-layout-seed-file" && i + 1 < plan.cc1.size()) {
+            (void)files->openFileForRead(plan.cc1[++i]);
+            result.emplace_back("-frandomize-layout-seed=" + seed);
+        } else {
+            result.emplace_back(arg);
+        }
+    }
+    files->finish();
+    if (files->dynamic_path) return -1;
     std::set<std::string> unique;
     for (const auto &entry : invocation.getHeaderSearchOpts().UserEntries)
         unique.insert(absolute(entry.Path));
@@ -198,6 +214,9 @@ extern "C" int dcc_clang_frontend(char **argv, char ***cc1, char ***roots, int j
             unique.insert(llvm::sys::path::parent_path(absolute(path)).str());
     if (!preprocessor.ImplicitPCHInclude.empty())
         unique.insert(llvm::sys::path::parent_path(absolute(preprocessor.ImplicitPCHInclude)).str());
+    const auto &suppression = invocation.getDiagnosticOpts().DiagnosticSuppressionMappingsFile;
+    if (!suppression.empty())
+        unique.insert(llvm::sys::path::parent_path(absolute(suppression)).str());
     for (const auto &path : unique) if (!path.empty()) directories.push_back(path);
     *cc1 = copy(result); *roots = copy(directories);
     return *cc1 && *roots ? 0 : -1;

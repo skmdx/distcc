@@ -94,6 +94,7 @@ public:
             path = files.translate(normalized);
         });
         DccChildCompiler compiler(new clang::CompilerInstance(invocation, std::move(pch)));
+        compiler->setVirtualFileSystem(manager->getVirtualFileSystemPtr());
         compiler->setFileManager(manager);
         compiler->createDiagnostics(diagnostics, false);
         compiler->createSourceManager();
@@ -141,53 +142,70 @@ static int remote(llvm::ArrayRef<const char *> argv, int fd) {
     bool ok = false;
     auto invocation = std::make_shared<clang::CompilerInvocation>();
     DccChildCompiler compiler(new clang::CompilerInstance(invocation, std::make_shared<clang::PCHContainerOperations>()));
-    if (dcc_parse_compiler_invocation(*compiler, args)) {
-        const auto &options = invocation->getFrontendOpts();
-        if (options.ShowVersion || options.ShowHelp)
-            return clang::ExecuteCompilerInvocation(compiler.get()) ? 0 : 1;
-        invocation->getFrontendOpts().OutputFile = output;
-        auto &deps = invocation->getDependencyOutputOpts();
-        if (!deps.OutputFile.empty()) deps.OutputFile = dependencies;
-        // LLVM profile readers use physical paths outside the frontend VFS.
-        dcc_clang_profile_inputs(invocation->getCodeGenOpts(), [&](std::string &path) {
-            if (!llvm::sys::path::is_absolute(path)) path = std::string(cwd) + '/' + path;
-            llvm::SmallString<256> normalized(path);
-            llvm::sys::path::remove_dots(normalized, true);
-            path = std::string(root) + normalized.str().str();
-        });
-        llvm::IntrusiveRefCntPtr<RemoteFiles> files(new RemoteFiles(dup(fd), cwd, dcc_file_cache_records, client_identity,
-            llvm::sys::path::parent_path(root).str()));
-        if (auto error = files->prepare(*invocation)) {
-            llvm::errs() << "distcc: preparing frontend filesystem: " << error.message() << '\n';
-            return 1;
-        }
-        auto finish = llvm::scope_exit([&] { files->finish(); });
-        compiler->setFileManager(new clang::FileManager(invocation->getFileSystemOpts(), files));
-        compiler->createSourceManager();
-        struct RemotePchBridge final : dcc_pch::RemoteBridge {
-            RemoteFiles &rf;
-            explicit RemotePchBridge(RemoteFiles &rf) : rf(rf) {}
-            void allow_local_file(const std::string &path) override { rf.allowLocalFile(path); }
-            bool prefetch_status(const std::vector<std::string> &paths) override {
-                std::vector<RemoteFiles::Query> q;
-                q.reserve(paths.size());
-                for (const auto &p : paths) q.push_back({DCC_FS_STATUS, p});
-                return !rf.prefetch(q);
-            }
-            bool stat_cached(llvm::StringRef path, dcc_pch::FileId &id,
-                             uint64_t &size, int64_t &mtime_ns) override {
-                return rf.statCached(path, id.fs, id.file, size, mtime_ns);
-            }
-        } pch_bridge(*files);
-        dcc_pch::Session pch(*compiler, args, cwd, llvm::sys::path::parent_path(root),
-                             client_identity, &pch_bridge, files);
-        pch.prepare();
-        dcc_result::Result result(*files, *compiler, cwd);
-        auto generated = dcc_clang_codegen(*compiler, [&](unsigned count) { return files->codegen_cpus(count); },
-                                           &result);
-        ok = generated ? *generated : clang::ExecuteCompilerInvocation(compiler.get());
-        pch.finish(ok);
+    clang::DiagnosticOptions parse_options;
+    clang::TextDiagnosticBuffer parse_buffer;
+    clang::DiagnosticsEngine parse_diagnostics(clang::DiagnosticIDs::create(), parse_options, &parse_buffer, false);
+    bool parsed = clang::CompilerInvocation::CreateFromArgs(*invocation, args, parse_diagnostics);
+    if (!parsed) {
+        compiler->createVirtualFileSystem(llvm::vfs::getRealFileSystem(), &parse_buffer);
+        compiler->createDiagnostics();
+        parse_buffer.FlushDiagnostics(compiler->getDiagnostics());
+        return 1;
     }
+    const auto &options = invocation->getFrontendOpts();
+    if (options.ShowVersion || options.ShowHelp) {
+        compiler->createVirtualFileSystem(llvm::vfs::getRealFileSystem(), &parse_buffer);
+        compiler->createDiagnostics();
+        parse_buffer.FlushDiagnostics(compiler->getDiagnostics());
+        return !compiler->getDiagnostics().hasErrorOccurred() &&
+               clang::ExecuteCompilerInvocation(compiler.get()) ? 0 : 1;
+    }
+    invocation->getFrontendOpts().OutputFile = output;
+    auto &deps = invocation->getDependencyOutputOpts();
+    if (!deps.OutputFile.empty()) deps.OutputFile = dependencies;
+    // LLVM profile readers use physical paths outside the frontend VFS.
+    dcc_clang_profile_inputs(invocation->getCodeGenOpts(), [&](std::string &path) {
+        if (!llvm::sys::path::is_absolute(path)) path = std::string(cwd) + '/' + path;
+        llvm::SmallString<256> normalized(path);
+        llvm::sys::path::remove_dots(normalized, true);
+        path = std::string(root) + normalized.str().str();
+    });
+    llvm::IntrusiveRefCntPtr<RemoteFiles> files(new RemoteFiles(dup(fd), cwd, dcc_file_cache_records, client_identity,
+        llvm::sys::path::parent_path(root).str()));
+    if (auto error = files->prepare(*invocation)) {
+        llvm::errs() << "distcc: preparing frontend filesystem: " << error.message() << '\n';
+        return 1;
+    }
+    auto finish = llvm::scope_exit([&] { files->finish(); });
+    compiler->createVirtualFileSystem(files, &parse_buffer);
+    compiler->createDiagnostics();
+    parse_buffer.FlushDiagnostics(compiler->getDiagnostics());
+    if (compiler->getDiagnostics().hasErrorOccurred()) return 1;
+    compiler->setFileManager(new clang::FileManager(invocation->getFileSystemOpts(), files));
+    compiler->createSourceManager();
+    struct RemotePchBridge final : dcc_pch::RemoteBridge {
+        RemoteFiles &rf;
+        explicit RemotePchBridge(RemoteFiles &rf) : rf(rf) {}
+        void allow_local_file(const std::string &path) override { rf.allowLocalFile(path); }
+        bool prefetch_status(const std::vector<std::string> &paths) override {
+            std::vector<RemoteFiles::Query> q;
+            q.reserve(paths.size());
+            for (const auto &p : paths) q.push_back({DCC_FS_STATUS, p});
+            return !rf.prefetch(q);
+        }
+        bool stat_cached(llvm::StringRef path, dcc_pch::FileId &id,
+                         uint64_t &size, int64_t &mtime_ns) override {
+            return rf.statCached(path, id.fs, id.file, size, mtime_ns);
+        }
+    } pch_bridge(*files);
+    dcc_pch::Session pch(*compiler, args, cwd, llvm::sys::path::parent_path(root),
+                         client_identity, &pch_bridge, files);
+    pch.prepare();
+    dcc_result::Result result(*files, *compiler, cwd);
+    auto generated = dcc_clang_codegen(*compiler, [&](unsigned count) { return files->codegen_cpus(count); },
+                                       &result);
+    ok = generated ? *generated : clang::ExecuteCompilerInvocation(compiler.get());
+    pch.finish(ok);
     return ok ? 0 : 1;
 }
 

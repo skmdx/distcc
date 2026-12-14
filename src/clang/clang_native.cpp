@@ -5,6 +5,7 @@
 #include <clang/Driver/Job.h>
 #include <clang/Driver/ToolChain.h>
 #include <clang/Frontend/CompilerInstance.h>
+#include <clang/Frontend/TextDiagnosticPrinter.h>
 #include <clang/FrontendTool/Utils.h>
 #include <clang/Tooling/Tooling.h>
 #include <llvm/TargetParser/Host.h>
@@ -97,8 +98,11 @@ int run(llvm::ArrayRef<const char *> original) {
     for (const auto &argument : command) args.push_back(argument.c_str());
     int status = 1;
     {
-        clang::DiagnosticOptions options;
-        auto diagnostics = clang::CompilerInstance::createDiagnostics(*llvm::vfs::getRealFileSystem(), options);
+        auto options = clang::CreateAndPopulateDiagOpts(args);
+        auto *printer = new clang::TextDiagnosticPrinter(llvm::errs(), *options);
+        printer->setPrefix(llvm::sys::path::filename(args[0]).str());
+        auto diagnostics = clang::CompilerInstance::createDiagnostics(
+            *llvm::vfs::getRealFileSystem(), *options, printer);
         clang::driver::Driver driver(args[0], llvm::sys::getDefaultTargetTriple(), *diagnostics);
         driver.setTargetAndMode(clang::driver::ToolChain::getTargetAndModeFromProgramName(args[0]));
         bool single = false;
@@ -115,7 +119,7 @@ int run(llvm::ArrayRef<const char *> original) {
         };
         driver.CC1Main = cc1;
         std::unique_ptr<clang::driver::Compilation> compilation(driver.BuildCompilation(args));
-        if (compilation && !compilation->containsError()) {
+        if (compilation && !compilation->containsError() && !diagnostics->hasErrorOccurred()) {
             std::vector<std::unique_ptr<clang::driver::Command>> originals;
             // This Compilation owns a mutable list. LLVM 22 exposes it only
             // through a const accessor; preserve all other job subclasses.

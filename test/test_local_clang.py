@@ -1672,6 +1672,33 @@ ssize_t write(int fd, const void *data, size_t len) {
             self.assertEqual(r.returncode, 0, f'link {i} failed ({r.returncode}): {r.stderr}')
             self.assertEqual(subprocess.run([str(self.work / f'link_race_{i}')]).returncode, 0)
 
+    def test_driver_werror_and_suppression_mappings_and_randstruct(self):
+        self.start_local()
+        # 1. Driver-level -Werror=ignored-optimization-argument must match direct clang.
+        direct = subprocess.run(
+            [self.compiler, '-Werror=ignored-optimization-argument', '-falign-jumps=1',
+             '-c', '-x', 'c', '/dev/null', '-o', '/dev/null'],
+            capture_output=True, timeout=30)
+        via_distcc = self.command(
+            ['-Werror=ignored-optimization-argument', '-falign-jumps=1',
+             '-c', '-x', 'c', '/dev/null', '-o', '/dev/null'])
+        self.assertEqual(via_distcc.returncode, direct.returncode, via_distcc.stderr)
+
+        # 2. --warning-suppression-mappings= and -frandomize-layout-seed-file= must work without crashing.
+        supp = self.work / 'suppress.txt'
+        supp.write_text('[unused-variable]\nsrc:*\n')
+        seed = self.work / 'randstruct.seed'
+        seed.write_text('0514dd7d64a1f2e95b81d6f1ed947d99f5c796b03029781a91b435553a326bd7\n')
+        src = self.work / 'kflags.c'
+        src.write_text('struct __attribute__((randomize_layout)) s { int a; int b; };\n'
+                       'int f(struct s *p) { int unused = 0; return p->a + p->b; }\n')
+        obj = self.work / 'kflags.o'
+        res = self.command(
+            ['-Wall', '-Werror', f'--warning-suppression-mappings={supp}',
+             f'-frandomize-layout-seed-file={seed}', '-c', str(src), '-o', str(obj)])
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue(obj.exists())
+
 
 if __name__ == '__main__':
     unittest.main()

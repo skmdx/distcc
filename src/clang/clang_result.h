@@ -136,6 +136,7 @@ inline bool eligible(const clang::CompilerInvocation &invocation) {
         c.SanitizeMetadataIgnorelistFiles.empty() && c.AsSecureLogFile.empty() &&
         c.MSSecureHotPatchFunctionsFile.empty() &&
         !g.VerifyDiagnostics && g.DiagnosticLogFile.empty() && g.DiagnosticSerializationFile.empty() &&
+        g.DiagnosticSuppressionMappingsFile.empty() &&
         g.getFormat() == clang::DiagnosticOptions::Clang &&
         !d.ShowHeaderIncludes && d.ShowIncludesDest == clang::ShowIncludesDestination::None &&
         d.HeaderIncludeOutputFile.empty() && d.DOTOutputFile.empty() && d.ModuleDependencyOutputDir.empty();
