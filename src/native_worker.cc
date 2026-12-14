@@ -64,8 +64,9 @@ bool child_descriptors(int *fds, unsigned count, unsigned operation) {
 
 int dcc_native_worker(int control, int (*execute)(int, unsigned), int (*plan)(int, unsigned, int)) {
     // This service outlives its caller. Retain only stdio and its control
-    // channel; inherited pipes and locks would keep the caller's jobs alive.
-    if (dup2(control, 3) < 0 || close_range(4, ~0U, 0)) return 1;
+    // channel; inherited pipes, locks and working directories would keep the
+    // caller's jobs or mounts alive.
+    if (dup2(control, 3) < 0 || close_range(4, ~0U, 0) || chdir("/") < 0) return 1;
     control = 3;
     struct sigaction ignore_pipe{}, inherited_pipe{};
     ignore_pipe.sa_handler = SIG_IGN;

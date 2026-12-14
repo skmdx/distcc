@@ -1699,6 +1699,29 @@ ssize_t write(int fd, const void *data, size_t len) {
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertTrue(obj.exists())
 
+    def test_resident_worker_releases_working_directory(self):
+        self.start_local(hosts=self.host(0, ',tcp'))
+        subdir = self.work / 'ephemeral'
+        subdir.mkdir()
+        src = subdir / 'unit.c'
+        obj = subdir / 'unit.o'
+        src.write_text('int f(void) { return 7; }\n')
+        res = subprocess.run([self.build / 'distcc', self.compiler, '-c', 'unit.c', '-o', 'unit.o'],
+                             cwd=subdir, env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        log = (self.work / 'client.log').read_text()
+        match = re.search(r'started local compiler libraries pid=(\d+)', log)
+        self.assertIsNotNone(match, log)
+        pid = match.group(1)
+        self.assertEqual(os.readlink(f'/proc/{pid}/cwd'), '/')
+        shutil.rmtree(subdir)
+        src2 = self.work / 'after.c'
+        obj2 = self.work / 'after.o'
+        src2.write_text('int g(void) { return 9; }\n')
+        res2 = self.command(['-c', str(src2), '-o', str(obj2)])
+        self.assertEqual(res2.returncode, 0, res2.stderr)
+        self.assertEqual(os.readlink(f'/proc/{pid}/cwd'), '/')
+
 
 if __name__ == '__main__':
     unittest.main()
