@@ -27,6 +27,7 @@ class MultiSourceTest(BrokerTestCase):
         self.start_broker(hosts=' '.join(self.host(i, ',tcp') for i in range(len(self.ports))))
         self.env = dict(self.env, DISTCC_GCC_SCAN_LIBRARY=self.module, DISTCC_FRONTEND_REMOTE="1",
                         DISTCC_FRONTEND_ROOTS=str(self.root),
+                        DISTCC_GCC_PLAN_LIBRARY=str(self.build / 'gcc_plan.so'),
                         PATH=str(self.build) + os.pathsep + os.environ['PATH'])
         self.first = self.root / 'first.cpp'
         self.last = self.root / 'last.cpp'
@@ -151,6 +152,19 @@ class MultiSourceTest(BrokerTestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('expected compound failure', result.stderr)
         self.assertEqual(self.output.read_bytes(), b'existing executable')
+
+    def test_compound_c_and_preprocessed_assembly(self):
+        main_c = self.root / 'main_asm.c'
+        helper_s = self.root / 'helper_asm.S'
+        main_c.write_text('extern int asm_flag; int main(void) { return asm_flag == 42 ? 0 : 1; }\n')
+        helper_s.write_text('#define ASM_VAL 42\n.data\n.globl asm_flag\nasm_flag:\n.long ASM_VAL\n.section .note.GNU-stack,"",@progbits\n')
+        before = self.completed()
+        result = subprocess.run([self.build / 'distcc', 'gcc', str(main_c), str(helper_s),
+                                 '-o', str(self.output)], env=self.env, cwd=self.root,
+                                text=True, capture_output=True, timeout=90)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(subprocess.call([self.output]), 0)
+        self.assertEqual(self.completed() - before, 2, result.stderr)
 
 
 if __name__ == '__main__':

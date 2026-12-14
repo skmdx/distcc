@@ -77,9 +77,14 @@ def plan(command, directory):
         if len(inputs) != 1 or inputs[0] == '-':
             raise LocalOnly('frontend does not read one independent source file')
         source = inputs[0]
-        language = 'c++' if Path(frontend[0]).name == 'cc1plus' else 'c'
-        if any(args[0] == '-fpreprocessed' for _, args in stage):
-            language = 'c++-cpp-output' if language == 'c++' else 'cpp-output'
+        if any(args[0] == '-lang-asm' for _, args in stage):
+            language = 'assembler-with-cpp'
+        elif any(args[0] == '-E' for _, args in stage):
+            raise LocalOnly('unexpected preprocessing stage')
+        else:
+            language = 'c++' if Path(frontend[0]).name == 'cc1plus' else 'c'
+            if any(args[0] == '-fpreprocessed' for _, args in stage):
+                language = 'c++-cpp-output' if language == 'c++' else 'cpp-output'
         obj = str(directory / (str(index) + '.o'))
         extra, dependencies = [], None
         for is_input, args in stage:
