@@ -2977,6 +2977,48 @@ class FrontendTest(BrokerTestCase):
                 self.assertEqual((output.read_bytes(), deps.read_bytes()), expected)
                 self.assertIn(b'frontend filesystem:', result.stderr)
 
+    def test_randstruct_uses_client_layout(self):
+        clang = self.start_frontend()
+        layout = 'struct __attribute__((randomize_layout)) S { int a, b, c, d, e, f; };\n'
+        reader = layout + ('int check(struct S *p) { return p->a != 1 || p->b != 2 || p->c != 3 || '
+                           'p->d != 4 || p->e != 5 || p->f != 6; }\n')
+        (self.work/'reader.c').write_text(reader)
+        (self.work/'reader.i').write_text(reader)
+        (self.work/'caller.c').write_text(layout + 'int check(struct S *);\n'
+            'int main(void) { struct S s = {.a=1,.b=2,.c=3,.d=4,.e=5,.f=6}; return check(&s); }\n')
+        seed = self.work/'seed'
+        file_arg = f'-frandomize-layout-seed-file={seed}'
+        config = self.work/'layout.cfg'
+        config.write_text(file_arg + '\n')
+        literal = '-frandomize-layout-seed=client'
+
+        def check(flags, source='reader.c', remote=True):
+            with self.subTest(source=source, flags=flags):
+                result = subprocess.run([self.build/'distcc', clang, *flags, '-O2', '-c', source, '-o', 'reader.o'],
+                                        cwd=self.work, env=self.env, capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn('frontend filesystem:', result.stderr)
+                self.assertEqual('pooled TCP job completed' in result.stderr, remote, result.stderr)
+                if remote:
+                    backend = required_match(r'exec on .* -x ir .*', result.stderr).group()
+                    self.assertNotIn('-frandomize-layout-seed', backend)
+                else:
+                    self.assertIn('exec on localhost:', result.stderr)
+                subprocess.run([clang, *flags, 'caller.c', 'reader.o', '-o', 'probe'],
+                               cwd=self.work, check=True, capture_output=True, timeout=30)
+                subprocess.run([self.work/'probe'], check=True, timeout=5)
+                (self.work/'reader.o').unlink()
+
+        seed.write_text('client')
+        check([file_arg, '-flto=thin'])
+        check([literal])
+        check(['-Xclang', file_arg])
+        check([f'-Xclang={literal}'])
+        check([literal], source='reader.i', remote=False)
+        for value in ('', 'changed'):
+            seed.write_text(value)
+            check([f'--config={config}'], remote=False)
+
     def test_remote_frontend_default_dependency_path_follows_object_output(self):
         clang = self.start_frontend()
         source_dir, output_dir = self.work/'sources', self.work/'objects'

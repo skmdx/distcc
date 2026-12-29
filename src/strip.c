@@ -34,6 +34,7 @@
 #include <sys/stat.h>
 
 #include "distcc.h"
+#include "clang/clang_inputs.h"
 #include "trace.h"
 #include "util.h"
 #include "exitcode.h"
@@ -91,6 +92,13 @@ int dcc_strip_local_args(char **from, char ***out_argv, const char *input_fname)
         if (offload && !strncmp(offload, "cl", 2)) to[to_i++] = (char *)"-cl-no-stdinc";
     }
     for (from_i = 1; from[from_i]; from_i++) {
+        if (ir) {
+            int forwarded = str_equal("-Xclang", from[from_i]) && from[from_i + 1];
+            if (dcc_clang_layout_seed(from[from_i + forwarded])) {
+                from_i += forwarded;
+                continue;
+            }
+        }
         if ((dcc_is_literal_option(from[from_i]) || str_equal("-Xarch_host", from[from_i])) && from[from_i + 1]) {
             to[to_i++] = from[from_i++];
             to[to_i++] = from[from_i];

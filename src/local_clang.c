@@ -524,6 +524,7 @@ int dcc_frontend_prepare(char **argv, const char *input, struct dcc_job **result
     job->kind = DCC_JOB_FRONTEND;
     job->cwd = getcwd(NULL, 0);
     int ret = job->cwd ? dcc_clang_local_prepare(argv, input, &job->argv, &job->fs_roots) : EXIT_IO_ERROR;
+    if (!ret && !job->argv[0]) ret = EXIT_LOCAL_COMPILE;
     if (!ret && dcc_frontend_fs_add_roots(job, getenv("DISTCC_FRONTEND_ROOTS")))
         ret = EXIT_DISTCC_FAILED;
     if (ret) { dcc_job_free(job); return ret; }

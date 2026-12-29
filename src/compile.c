@@ -59,6 +59,7 @@
 #include "lock.h"
 #include "timeval.h"
 #include "compile.h"
+#include "clang/clang_inputs.h"
 #include "broker.h"
 #include "workload.h"
 #include "dotd.h"
@@ -529,6 +530,17 @@ dcc_build_somewhere(char *argv[],
     remote_frontend = !ret && broker &&
         dcc_getenv_bool("DISTCC_FRONTEND_REMOTE", 1) &&
         (dcc_cpp_gcc(argv, input_fname) || (!preprocess_only && dcc_cpp_ir(argv, input_fname)));
+    /* Clang's layout shuffle depends on its host C++ library. Freeze the
+     * client's layout in IR, or keep the whole compile here if IR is skipped. */
+    if (!ret && dcc_clang_driver_mode(argv[0])) {
+        for (char **arg = argv + 1; *arg; ++arg) {
+            if (!dcc_clang_layout_seed(*arg)) continue;
+            remote_frontend = 0;
+            if (!dcc_cpp_ir(argv, input_fname) || dcc_is_preprocessed(input_fname))
+                ret = EXIT_LOCAL_COMPILE;
+            break;
+        }
+    }
     if (preprocess_only && !remote_frontend)
         ret = EXIT_LOCAL_CPP;
     const char *offload = !ret ? dcc_offload_language(argv) : NULL;
