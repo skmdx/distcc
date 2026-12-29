@@ -320,6 +320,31 @@ class ThinLTOTest(BrokerTestCase):
         self.assertNotEqual(failed.returncode, 0)
         self.assertEqual(failed.stderr.count('duplicate symbol:'), 1, failed.stderr)
 
+    def test_incbin_backend_reads_client_payload_alongside_remote_job(self):
+        compiler = shutil.which('clang')
+        (self.work/'embedded.c').write_text(
+            'asm(".pushsection .rodata\\n.globl blob\\nblob:\\n'
+            '.incbin \\"payload.bin\\"\\n.popsection");\n')
+        (self.work/'caller.c').write_text(
+            'asm(".text");\nextern const char blob[];\n'
+            "int main(void) { return blob[0] != 'a' || blob[3] != 'd'; }\n")
+        payload = self.work/'payload.bin'
+        payload.write_bytes(b'abcd')
+        self.run_command([compiler, '-O2', '-flto=thin', '-c', 'embedded.c', 'caller.c'], check=True)
+        command = [compiler, '-flto=thin', '-fuse-ld=lld',
+                   '-Wl,--thinlto-distributor='+str(self.build/'distcc-thinlto'),
+                   '-Wl,--thinlto-remote-compiler='+compiler,
+                   'embedded.o', 'caller.o', '-o', 'probe']
+        result = self.run_command(command)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr.count('distcc-thinlto: compiled on'), 1, result.stderr)
+        self.assertEqual(self.run_command(['./probe']).returncode, 0)
+        payload.unlink()
+        missing = self.run_command(command)
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn('payload.bin', missing.stderr)
+        self.assertNotIn('retrying backend', missing.stderr)
+
     def test_remote_only_tiny_module_runs_one_unsplit_backend(self):
         self.restart_server(self.build/'distccd', address='127.0.0.2')
         self.addCleanup(self.restart_server, self.build/'distccd')

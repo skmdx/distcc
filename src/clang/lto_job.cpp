@@ -6,14 +6,18 @@
 #include <lld/Common/Driver.h>
 #include <llvm/ADT/ScopeExit.h>
 #include <llvm/Bitcode/BitcodeReader.h>
+#include <llvm/IR/Module.h>
 #include <llvm/IR/ModuleSummaryIndex.h>
+#include <llvm/LTO/LTOBackend.h>
 #include <llvm/Object/ELFObjectFile.h>
+#include <llvm/Object/IRObjectFile.h>
 #include <llvm/ObjCopy/CommonConfig.h>
 #include <llvm/ObjCopy/ELF/ELFConfig.h>
 #include <llvm/ObjCopy/ELF/ELFObjcopy.h>
 #include <llvm/Support/JSON.h>
 #include <llvm/Support/MemoryBuffer.h>
 #include <llvm/Support/Path.h>
+#include <llvm/Support/Regex.h>
 #include <fcntl.h>
 #include <sched.h>
 #include <sys/mman.h>
@@ -117,6 +121,31 @@ Error dcc_localize_elf(int fd, ArrayRef<std::string> names, raw_ostream &output)
     return objcopy::elf::executeObjcopyOnBinary(config, {}, *elf, output);
 }
 
+// Module assembly is encoded in bitcode, outside the summary index. Leave
+// function bodies and metadata lazy and let Clang diagnose unknown formats.
+static bool needsClientAssembler(StringRef snapshot) {
+    auto buffer = MemoryBuffer::getFile(snapshot, false, false);
+    if (!buffer) return false;
+    auto object = expectedToOptional(object::IRObjectFile::findBitcodeInMemBuffer(
+        (*buffer)->getMemBufferRef()));
+    if (!object) return false;
+    auto bitcode = expectedToOptional(lto::findThinLTOModule(*object));
+    if (!bitcode) return false;
+    LLVMContext context;
+    auto module = expectedToOptional(bitcode->getLazyModule(context, true, false));
+    if (!module) return false;
+    auto incbin = [](StringRef text) {
+        static const Regex directive("(^|[;:\n])[ \t]*\\.incbin[ \t\"]");
+        return text.contains(".incbin") && directive.match(text);
+    };
+#if LLVM_VERSION_MAJOR >= 23
+    return llvm::any_of((*module)->getModuleInlineAsm(),
+        [&](const Module::GlobalAsmFragment &fragment) { return incbin(fragment.Asm); });
+#else
+    return incbin((*module)->getModuleInlineAsm());
+#endif
+}
+
 int dcc_lto_plan(const char *description, int output) {
     auto buffer = MemoryBuffer::getFile(description);
     if (!buffer) return fail(buffer.getError().message());
@@ -147,6 +176,8 @@ int dcc_lto_plan(const char *description, int output) {
         }
         json::Object row{{"instructions", instructions}, {"functions", functions},
                          {"largest_function", largest}};
+        auto snapshot = job->getString("snapshot");
+        row["client_asm"] = snapshot && needsClientAssembler(*snapshot);
         if (auto *args = job->getArray("driver")) {
             std::vector<std::string> words;
             SmallVector<const char *> command;

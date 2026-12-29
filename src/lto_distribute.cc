@@ -207,6 +207,7 @@ struct Task : Backend {
     std::vector<Input> files;
     std::optional<size_t> partition;
     uint64_t bytes = 0, instructions = 0, partitions = 1;
+    bool client_asm = false;
     string index;
     const Snapshot *index_file = nullptr;
     std::shared_ptr<Group> group;
@@ -297,7 +298,7 @@ struct HedgeState {
     }
 };
 
-static int retry_backend(const Words &args, string *stdout_out = nullptr, string *stderr_out = nullptr);
+static int local_backend(const Words &args, string *stdout_out = nullptr, string *stderr_out = nullptr);
 static void publish(const fs::path &source, const fs::path &destination);
 
 static bool rewrite_output_arg(Words &args, const string &orig_out, const string &orig_dst, const string &replacement) {
@@ -373,7 +374,7 @@ class Scheduler {
                 dcc_set_thread_cancel_fd(st->hedge_cancel.fd);
                 string out_buf, err_buf;
                 try {
-                    int rc = retry_backend(hargs, &out_buf, &err_buf);
+                    int rc = local_backend(hargs, &out_buf, &err_buf);
                     if (!rc && !cancelling() && !st->claimed.exchange(true, std::memory_order_acq_rel)) {
                         publish(hedge_dst, st->destination);
                         HedgeState::signal(st->primary_cancel.fd);
@@ -506,7 +507,7 @@ static void local_tool(const string &compiler, char operation, const fs::path &d
     if (status) throw Failure("local LLVM tool failed", status);
 }
 
-static int retry_backend(const Words &args, string *stdout_out, string *stderr_out) {
+static int local_backend(const Words &args, string *stdout_out, string *stderr_out) {
     Fd out(dcc_job_memfd("distcc-backend-stdout")), err(dcc_job_memfd("distcc-backend-stderr"));
     pid_t child = rust::spawn(args, {}, out.fd, err.fd, nullptr, true);
     try {
@@ -704,7 +705,7 @@ struct Distribution {
         check_cancelled();
         if (ret && !link && !cancelling() && rust::env("DISTCC_FALLBACK") != "0" && rust::env("DISTCC_SKIP_LOCAL_RETRY") != "1") {
             fprintf(stderr, "%s: retrying backend locally\n", helper);
-            ret = retry_backend(args);
+            ret = local_backend(args);
         }
         if (ret) throw Failure("backend failed", ret);
     }
@@ -770,7 +771,24 @@ struct Distribution {
                                    total_instructions ? double(t.instructions)/total_instructions : 0.);
         bool split = t.partitions > 1;
         auto dir = work.dir / std::to_string(sequence++);
-        pool.enqueue(priority, !split, [this, split, dir, t = std::move(t)](int &fd) -> Completion {
+        bool submit = !split && !t.client_asm;
+        pool.enqueue(priority, submit, [this, split, dir, t = std::move(t)](int &fd) -> Completion {
+            if (t.client_asm) {
+                // The client assembler resolves .incbin in the linker's cwd.
+                // It reopens the original module and imports by name, so never
+                // publish an object if those inputs changed after snapshotting.
+                auto args = command(t);
+                require(rewrite_output_arg(args, t.outputs[0], t.destinations[0], dir), "missing backend output");
+                if (verbose) fprintf(stderr, "%s: client assembly %s\n", helper, t.inputs[0].c_str());
+                if (int ret = local_backend(args)) throw Failure("client assembly failed", ret);
+                for (auto &[name, data] : t.files) {
+                    struct stat st;
+                    require(!stat(name.c_str(), &st) && stamp(st) == stamp(*data.origin),
+                            "backend input changed after snapshot");
+                }
+                publish(dir, t.destinations[0]);
+                return {};
+            }
             if (split) {
                 return [this, children = prepare(dir, t)]() mutable {
                     for (auto &child : children) { register_inputs(child); enqueue(std::move(child)); }
@@ -813,6 +831,8 @@ struct Distribution {
                 json_object_array_add(plan.get(), row);
                 planned.push_back(tasks.size()-1);
                 json_object_object_add(row, "source", json_object_new_string(t.inputs[0].c_str()));
+                if (!link && t.outputs.size() == 1)
+                    json_object_object_add(row, "snapshot", json_object_new_string(t.files.front().data.path.c_str()));
                 t.index_file = by_name.at(absolute_name(t.index));
                 json_object_object_add(row, "index", json_object_new_string(t.index_file->path.c_str()));
                 if (!template_row) {
@@ -838,12 +858,14 @@ struct Distribution {
                                              request.args[0]);
                 for (size_t i = 0; i < planned.size(); ++i) {
                     auto &t = tasks[planned[i]];
-                    t.instructions = number(json_object_array_get_idx(weights.get(), i), "instructions");
+                    auto row = json_object_array_get_idx(weights.get(), i);
+                    t.instructions = number(row, "instructions");
+                    t.client_asm = json_object_get_boolean(field(row, "client_asm"));
                     total_instructions += t.instructions;
                 }
                 for (size_t i = 0; !profiled && total_instructions && i < planned.size(); ++i) {
                     auto &t = tasks[planned[i]];
-                    if (t.outputs.size() != 1) continue;
+                    if (t.client_asm || t.outputs.size() != 1) continue;
                     auto row = json_object_array_get_idx(weights.get(), i);
                     auto largest = number(row, "largest_function");
                     t.partitions = std::max<uint64_t>(1, std::min<uint64_t>({slots, number(row, "functions"),
