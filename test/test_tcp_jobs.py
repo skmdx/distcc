@@ -3019,6 +3019,38 @@ class FrontendTest(BrokerTestCase):
             seed.write_text(value)
             check([f'--config={config}'], remote=False)
 
+    def test_ir_backend_assembly_output_before_input(self):
+        clang = self.start_frontend()
+        for output in (['-o', 'out.s'], ['-oout.s']):
+            with self.subTest(output=output):
+                result = subprocess.run([self.build/'distcc', clang, '-frandomize-layout-seed=test',
+                                         '-march=native', '-S', *output, self.source.name],
+                                        cwd=self.work, env=self.env, capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('pooled TCP job completed', result.stderr)
+                self.assertIn('-x ir', result.stderr)
+                subprocess.run([clang, 'out.s', '-o', 'probe'], cwd=self.work, check=True, timeout=30)
+                subprocess.run([self.work/'probe'], check=True, timeout=5)
+                (self.work/'out.s').unlink()
+
+    def test_clang_suppression_mappings_preserve_werror(self):
+        clang = self.start_frontend()
+        (self.work/'warnings.txt').write_text('[unused-variable]\nsrc:*suppressed.c\n')
+        mapping = '--warning-suppression-mappings=./warnings.txt'
+        seed = '-frandomize-layout-seed=test'
+        for flags, remote in (([mapping], True), ([seed, '-flto=thin', mapping], False),
+                              ([seed, f'-Xclang={mapping}'], False)):
+            for source in ('suppressed.c', 'other.c'):
+                with self.subTest(flags=flags, source=source):
+                    (self.work/source).write_text('int f(void) { int unused; return 42; }\n')
+                    result = subprocess.run([self.build/'distcc', clang, *flags, '-Wall', '-Werror',
+                                             '-c', source, '-o', 'out.o'], cwd=self.work, env=self.env,
+                                            capture_output=True, text=True, timeout=30)
+                    self.assertEqual(result.returncode, 0 if source == 'suppressed.c' else 1, result.stderr)
+                    self.assertEqual('pooled TCP job completed' in result.stderr, remote, result.stderr)
+                    if source == 'other.c':
+                        self.assertIn('error: unused variable', result.stderr)
+
     def test_remote_frontend_default_dependency_path_follows_object_output(self):
         clang = self.start_frontend()
         source_dir, output_dir = self.work/'sources', self.work/'objects'

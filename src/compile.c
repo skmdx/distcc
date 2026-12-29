@@ -562,10 +562,13 @@ dcc_build_somewhere(char *argv[],
         }
         if (offload && tcp_jobs == 0) ret = EXIT_LOCAL_COMPILE;
     }
-    /* Driver config files belong to the client. Only a captured Clang
-     * frontend command has already expanded them before transport. */
+    /* The Clang frontend plan expands driver configs and provides a client
+     * filesystem for warning mappings. A separate IR backend has neither,
+     * and dropping the mappings could change which warnings become errors. */
     if (!ret && !(remote_frontend && dcc_cpp_ir(argv, input_fname)) &&
-        (dcc_argv_search(argv, "--config") || dcc_argv_startswith(argv, "--config=")))
+        (dcc_argv_search(argv, "--config") || dcc_argv_startswith(argv, "--config=") ||
+         dcc_argv_startswith(argv, "--warning-suppression-mappings=") ||
+         dcc_argv_startswith(argv, "-Xclang=--warning-suppression-mappings=")))
         ret = EXIT_LOCAL_COMPILE;
     /* The native GCC path retains '-' all the way to cc1 and transports its
      * input independently of pathname lookup. Other paths still inherit stdin. */

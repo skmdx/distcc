@@ -611,10 +611,13 @@ int dcc_set_input(char **a, char *ifname)
 {
     int i;
 
-    for (i =0; a[i]; i++)
-        if (dcc_is_literal_option(a[i]) && a[i+1]) {
+    /* Only positional arguments can be sources. With -S, both -o out.s
+     * and -oout.s can precede the input and look like assembler sources. */
+    for (i = 1; a[i]; i++)
+        if ((dcc_is_literal_option(a[i]) || has_separate_operand(a[i]) ||
+             !strcmp(a[i], "-o")) && a[i+1]) {
             i++;
-        } else if (dcc_is_source(a[i])) {
+        } else if (a[i][0] != '-' && dcc_is_source(a[i])) {
             rs_trace("changed input from \"%s\" to \"%s\"", a[i], ifname);
             free(a[i]);
             a[i] = strdup(ifname);
